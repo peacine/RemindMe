@@ -1,0 +1,941 @@
+// RemindMe 前端逻辑 —— 通过 pywebview 的 pywebview.api 调用 Python 后端
+
+const $ = (id) => document.getElementById(id);
+let state = {
+  page: 'todos', search: '', editingId: null, remindData: null, completingId: null, completeAfter: null,
+  scope: 'today', // 待办页视图：today=今天 / week=本周，默认今天；按 start_at 判定
+  calTarget: null, calView: 'day', calYear: 0, calMonth: 0, calSelected: null,
+  archiveFilter: null, archiveFilterLoaded: false, archiveYears: [],
+  // 归档树：按年展开、每年按周/月分组、勾选批量操作
+  at: { items: null, openYears: {}, groupBy: {}, openGroups: {}, selected: {}, loaded: false }
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+// 右上角提示框已按需求关闭：保留函数签名以便各调用点无需改动，静默不显示。
+function toast(title, msg) { /* no-op */ }
+
+// ---------- 导航 ----------
+document.querySelectorAll('.nav-item').forEach(el => {
+  el.addEventListener('click', () => {
+    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+    el.classList.add('active');
+    state.page = el.dataset.page;
+    $('pageTitle').textContent = { todos: '待办', archive: '归档', settings: '设置' }[state.page];
+    const showTop = state.page !== 'settings';
+    $('search').style.display = showTop ? '' : 'none';
+    // 今天/本周切换栏只在待办页显示
+    $('scopeBar').style.display = state.page === 'todos' ? '' : 'none';
+    $('fab').style.display = 'none'; // 由 render() 按是否需要展示（空状态时按钮并入提示区）
+    render();
+  });
+});
+
+// ---------- 待办页 今天/本周 切换（按 start_at 判定）----------
+window.setScope = (scope) => {
+  state.scope = scope;
+  $('scopeToday').classList.toggle('active', scope === 'today');
+  $('scopeWeek').classList.toggle('active', scope === 'week');
+  $('scopeAll').classList.toggle('active', scope === 'all');
+  render();
+};
+// start_at 是否落在「今天」或「本周」（周一为一周起点，与归档 ISO 周一致）
+function inScope(t) {
+  // 全部视图：不做任何筛选
+  if (state.scope === 'all') return true;
+  // 未设开始时间的待办：两个视图都显示，避免看不到
+  if (!t.start_at) return true;
+  const d = parseYmd(t.start_at.slice(0, 10));
+  if (!d) return true;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (state.scope === 'today') {
+    return d.getTime() === today.getTime();
+  }
+  const day = (today.getDay() + 6) % 7; // 周一=0
+  const mon = new Date(today); mon.setDate(today.getDate() - day);
+  const sun = new Date(mon); sun.setDate(mon.getDate() + 7);
+  return d >= mon && d < sun;
+}
+
+$('fab').addEventListener('click', () => openEdit(null));
+
+// 搜索：用拼音等输入法时，组合阶段的 value 是拼音字母，必须等 compositionend
+// 拿到最终文字再搜；否则 state.search 会卡在拼音上，表现为“搜不到”。
+let searchTimer = null, renderSeq = 0;
+function applySearch(value) {
+  state.search = (value || '').toLowerCase();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    if (state.page === 'todos' || state.page === 'archive') render();
+  }, 80);
+}
+$('search').addEventListener('compositionstart', () => { state.composing = true; });
+$('search').addEventListener('compositionend', e => {
+  state.composing = false;
+  applySearch(e.target.value);
+});
+$('search').addEventListener('input', e => {
+  if (state.composing || e.isComposing) return; // 组合中先不搜
+  applySearch(e.target.value);
+});
+$('search').addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+
+// ---------- 渲染 ----------
+async function render() {
+  const seq = ++renderSeq;
+  if (state.page === 'settings') { renderSettings(); return; }
+  const c = $('content');
+  if (state.page === 'todos') {
+    const all = await pywebview.api.active();
+    if (seq !== renderSeq) return; // 已有更新的渲染请求，丢弃旧结果
+    let items = all.filter(inScope);
+    if (state.search) items = items.filter(t => (t.title||'').toLowerCase().includes(state.search) || (t.notes||'').toLowerCase().includes(state.search));
+    $('navCount').textContent = items.length;
+    if (!items.length) {
+      if (!all.length) {
+        // 完全没有待办：新建按钮直接放在空状态中间，隐藏底部悬浮按钮
+        $('fab').style.display = 'none';
+        c.innerHTML = `<div class="empty">
+          <div class="big">☑</div>
+          <p>还没有待办，先创建一个吧</p>
+          <button class="btn primary empty-new" onclick="openEdit(null)">＋ 新建待办</button>
+        </div>`;
+      } else {
+        // 搜索/筛选无结果
+        $('fab').style.display = '';
+        const scopeName = state.scope === 'today' ? '今天' : (state.scope === 'week' ? '本周' : '全部');
+        const tip = state.search ? '没有匹配的待办' : `${scopeName}没有待办`;
+        c.innerHTML = `<div class="empty"><div class="big">🔍</div><p>${tip}</p></div>`;
+      }
+      return;
+    }
+    $('fab').style.display = '';
+    c.innerHTML = items.map(cardTodo).join('');
+  } else if (state.page === 'archive') {
+    await renderArchiveTree(seq);
+  }
+}
+
+// ---------- 归档树（年 → 周/月 → 待办） ----------
+async function renderArchiveTree(seq) {
+  const at = state.at;
+  if (!at.loaded) {
+    at.items = await pywebview.api.archive_items();
+    at.loaded = true;
+  }
+  if (seq !== renderSeq) return;
+  const all = at.items || [];
+  let items = all;
+  if (state.search) items = items.filter(t =>
+    (t.title||'').toLowerCase().includes(state.search) ||
+    (t.notes||'').toLowerCase().includes(state.search));
+  const searching = !!state.search;
+
+  // 年份统一按日历年(cy)分组；周号为该日历年内的第几周（前端统一计算，跨年不错位）
+  const collectYears = (arr) => [...new Set(
+    arr.map(t => t.cy).filter(y => y != null))].sort((a,b)=>b-a);
+  const allYears = collectYears(all);
+  const years = searching ? collectYears(items) : allYears;
+  if (!at.openYears.__init) {
+    if (allYears.length) at.openYears[allYears[0]] = true;
+    at.openYears.__init = true;
+  }
+  const sel = at.selected;
+  const selCount = Object.keys(sel).filter(k => sel[k]).length;
+
+  let html = `<div class="atbar">
+    <span class="at-count">已选 <b id="atSelCount">${selCount}</b> 项</span>
+    <button class="btn small" onclick="atSelectAll()">全选所有</button>
+    <button class="btn small" onclick="atClearSelect()">清空选择</button>
+    <div class="spacer"></div>
+    <button class="btn small" onclick="atExport('csv')">导出 CSV</button>
+    <button class="btn small" onclick="atExport('xlsx')">导出 Excel</button>
+    <button class="btn small" onclick="atExport('pdf')">导出 PDF</button>
+    <button class="btn small danger" onclick="atDeleteSelected()">删除选中</button>
+  </div>`;
+
+  if (!all.length) {
+    html += `<div class="empty"><div class="big">▤</div><p>还没有归档记录</p></div>`;
+    $('content').innerHTML = html;
+    return;
+  }
+  if (!items.length) {
+    html += `<div class="empty"><div class="big">🔍</div><p>没有匹配的归档记录</p></div>`;
+    $('content').innerHTML = html;
+    return;
+  }
+
+  for (const year of years) {
+    const yearItems = items.filter(t => t.cy === year);
+    if (!yearItems.length) continue;
+    const yOpen = searching ? true : at.openYears[year];
+    const mode = at.groupBy[year] || 'week';
+    const gid = (key) => `${year}-${mode}-${key}`;
+    const groups = atBuildGroups(yearItems, year, mode, gid);
+    html += `<div class="at-year">
+      <div class="at-year-head" onclick="atToggleYear(${year})">
+        <span class="at-caret ${yOpen?'open':''}">▸</span>
+        <b>${year} 年</b><span class="at-num">${yearItems.length} 条</span>
+      </div>`;
+    if (yOpen) {
+      html += `<div class="at-year-body">
+        <div class="at-mode"><span>分组：</span>
+          <button class="${mode==='week'?'active':''}" onclick="atSetGroupBy(${year},'week')">按周</button>
+          <button class="${mode==='month'?'active':''}" onclick="atSetGroupBy(${year},'month')">按月</button>
+        </div>`;
+      for (const g of groups) {
+        const gOpen = searching ? true : !!at.openGroups[g.id];
+        const picked = g.items.filter(t => sel[t.id]).length;
+        const allPicked = picked === g.items.length;
+        at.groups = at.groups || {};
+        at.groups[g.id] = g.items.map(t => t.id);
+        const range = mode === 'week' ? atWeekRange(year, g.key) : atMonthRange(year, g.key);
+        html += `<div class="at-group">
+          <div class="at-group-head">
+            <input type="checkbox" class="at-gcheck" data-gid="${g.id}" data-sel="${picked}" data-total="${g.items.length}"
+              ${allPicked?'checked':''} onclick="event.stopPropagation()" onchange="atToggleGroupAll('${g.id}',this.checked)">
+            <span class="at-gname" onclick="atToggleGroup('${g.id}')">
+              <span class="at-caret ${gOpen?'open':''}">▸</span>${esc(g.label)}
+              <span class="at-range">${esc(range)}</span><span class="at-num">${g.items.length} 条</span>
+            </span>
+          </div>`;
+        if (gOpen) {
+          html += `<div class="at-items">` + g.items.map(t => atItemRow(t)).join('') + `</div>`;
+        }
+        html += `</div>`;
+      }
+      html += `</div>`;
+    }
+    html += `</div>`;
+  }
+  $('content').innerHTML = html;
+  document.querySelectorAll('input.at-gcheck').forEach(el => {
+    el.indeterminate = +el.dataset.sel > 0 && +el.dataset.sel < +el.dataset.total;
+  });
+}
+
+function atBuildGroups(items, year, mode, gid) {
+  const map = {};
+  for (const t of items) {
+    const key = mode === 'week' ? atWeekOfYear(t, year) : t.cm;
+    if (key == null) continue;
+    (map[key] || (map[key] = [])).push(t);
+  }
+  const keys = Object.keys(map).map(Number).sort((a,b)=>a-b);
+  return keys.map(k => ({
+    key: k,
+    id: gid(k),
+    label: mode === 'week' ? `第 ${k} 周` : `${k} 月`,
+    items: map[k]
+  }));
+}
+// 完成日期在日历年内的周序号：周一为一周起点，含 1 月 1 日的那周为第 1 周。
+function atWeekOfYear(t, year) {
+  const s = (t.completed_at || '').slice(0, 10);
+  const p = s.split('-').map(Number);
+  if (p.length !== 3 || p[0] !== year) return null;
+  const d = new Date(p[0], p[1] - 1, p[2]);
+  const jan1 = new Date(year, 0, 1);
+  const offset = (jan1.getDay() + 6) % 7; // 1月1日是本周第几天(周一=0)
+  return Math.floor((offset + (d - jan1) / 86400000) / 7) + 1;
+}
+function atWeekRange(year, week) {
+  const jan1 = new Date(year, 0, 1);
+  const offset = (jan1.getDay() + 6) % 7;
+  const start = new Date(jan1);
+  start.setDate(jan1.getDate() - offset + (week - 1) * 7);
+  const end = new Date(start); end.setDate(start.getDate() + 6);
+  return `${ymd(start)} — ${ymd(end)}`;
+}
+function atMonthRange(year, month) {
+  const last = new Date(year, month, 0).getDate();
+  const p = n => String(n).padStart(2, '0');
+  return `${year}-${p(month)}-01 — ${year}-${p(month)}-${p(last)}`;
+}
+function atItemRow(t) {
+  const picked = !!state.at.selected[t.id];
+  return `<div class="at-item ${picked?'picked':''}">
+    <input type="checkbox" class="at-icheck" ${picked?'checked':''} onchange="atToggleSelect(${t.id},this.checked)">
+    <div class="at-item-main">
+      <div class="at-item-title">${esc(t.title)}</div>
+      <div class="at-item-meta">完成于 ${esc(t.completed_at||'')}</div>
+      ${t.complete_notes ? `<div class="at-item-note">完成情况：${esc(t.complete_notes)}</div>` : ''}
+    </div>
+    <div class="card-actions">
+      <button class="icon-btn restore" title="恢复为待办" onclick="restoreTodo(${t.id})"><svg><use href="#ic-restore"/></svg></button>
+      <button class="icon-btn del" title="彻底删除" onclick="deleteTodo(${t.id})"><svg><use href="#ic-del"/></svg></button>
+    </div>
+  </div>`;
+}
+
+window.atToggleYear = (year) => {
+  state.at.openYears[year] = !state.at.openYears[year];
+  render();
+};
+window.atSetGroupBy = (year, mode) => {
+  state.at.groupBy[year] = mode;
+  state.at.openGroups = {};
+  render();
+};
+window.atToggleGroup = (gid) => {
+  state.at.openGroups[gid] = !state.at.openGroups[gid];
+  render();
+};
+window.atToggleSelect = (id, on) => {
+  if (on) state.at.selected[id] = true; else delete state.at.selected[id];
+  render();
+};
+window.atToggleGroupAll = (gid, on) => {
+  const ids = (state.at.groups && state.at.groups[gid]) || [];
+  for (const id of ids) { if (on) state.at.selected[id] = true; else delete state.at.selected[id]; }
+  render();
+};
+window.atSelectAll = () => {
+  for (const t of (state.at.items || [])) state.at.selected[t.id] = true;
+  render();
+};
+window.atClearSelect = () => { state.at.selected = {}; render(); };
+window.selectedIds = () => Object.keys(state.at.selected).map(Number).filter(id => state.at.selected[id]);
+window.atExport = async (fmt) => {
+  const ids = selectedIds();
+  if (!ids.length) { toast('导出失败', '请先勾选要导出的归档记录'); return; }
+  const r = await pywebview.api.export_ids(fmt, ids);
+  toast(r.ok ? '导出完成' : '导出失败', r.msg);
+};
+window.atDeleteSelected = async () => {
+  const ids = selectedIds();
+  if (!ids.length) { toast('删除失败', '请先勾选要删除的归档记录'); return; }
+  askConfirm('确认批量删除', `确定要彻底删除选中的 ${ids.length} 条归档记录吗？此操作不可撤销。`, async () => {
+    const n = await pywebview.api.delete_many(ids);
+    state.at.selected = {};
+    state.at.loaded = false;
+    toast('已删除', `彻底删除 ${n} 条归档记录`);
+    render();
+  });
+};
+
+const REPEAT_LABEL = { daily:'每天', weekly:'每周', monthly:'每月' };
+function dueState(t) {
+  if (!t.due_at) return { cls:'', tag:'' };
+  const due = new Date(t.due_at.replace(/-/g,'/'));
+  if (isNaN(due.getTime())) return { cls:'', tag:'' };
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate()+1).getTime();
+  if (due.getTime() < now) return { cls:'overdue', tag:'已逾期' };
+  if (due.getTime() < tomorrow) return { cls:'due-today', tag:'今天到期' };
+  return { cls:'', tag:'' };
+}
+function cardTodo(t) {
+  const due = t.due_at ? formatDue(t.due_at) : '无到期时间';
+  const when = t.start_at ? `${formatDue(t.start_at)} → ${due}` : due;
+  const ds = dueState(t);
+  const rep = REPEAT_LABEL[t.repeat_rule];
+  return `<div class="card ${ds.cls}" data-id="${t.id}" draggable="true" ondblclick="openEdit(${t.id})">
+    <div class="card-body">
+      <div class="card-title">${esc(t.title)} ${t.in_progress ? `<span class="prog-badge">进行中</span>` : ''}${rep ? `<span class="repeat-badge">${rep}</span>` : ''}</div>
+      ${t.notes ? `<div class="card-notes">${esc(t.notes)}</div>` : ''}
+      <div class="card-meta">
+        <span class="due-tag ${ds.cls}">🕐 ${esc(when)}${ds.tag ? ` · ${ds.tag}` : ''}</span>
+        ${t.remind_before ? `<span>提前 ${t.remind_before} 分钟</span>` : ''}
+      </div>
+    </div>
+    <div class="card-actions" ondblclick="event.stopPropagation()">
+      <button class="icon-btn edit" title="编辑" onclick="openEdit(${t.id})"><svg><use href="#ic-edit"/></svg></button>
+      <button class="icon-btn done" title="标记完成" onclick="completeTodo(${t.id})"><svg><use href="#ic-done"/></svg></button>
+      <button class="icon-btn del" title="删除" onclick="deleteTodo(${t.id})"><svg><use href="#ic-del"/></svg></button>
+    </div>
+  </div>`;
+}
+
+// ---------- 拖拽排序 ----------
+let dragId = null;
+document.addEventListener('dragstart', e => {
+  const card = e.target.closest && e.target.closest('#content .card[data-id]');
+  if (!card) return;
+  dragId = card.dataset.id;
+  card.classList.add('dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  try { e.dataTransfer.setData('text/plain', dragId); } catch (_) {}
+});
+document.addEventListener('dragend', e => {
+  const card = e.target.closest && e.target.closest('#content .card[data-id]');
+  if (card) card.classList.remove('dragging');
+  document.querySelectorAll('.card.drag-over').forEach(c => c.classList.remove('drag-over'));
+  dragId = null;
+});
+document.addEventListener('dragover', e => {
+  if (dragId === null) return;
+  const card = e.target.closest && e.target.closest('#content .card[data-id]');
+  if (!card || card.dataset.id === dragId) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  document.querySelectorAll('.card.drag-over').forEach(c => c.classList.remove('drag-over'));
+  card.classList.add('drag-over');
+});
+document.addEventListener('drop', async e => {
+  const card = e.target.closest && e.target.closest('#content .card[data-id]');
+  if (!card || dragId === null) return;
+  e.preventDefault();
+  const targetId = card.dataset.id;
+  if (targetId === dragId) return;
+  const container = $('content');
+  const cards = Array.from(container.querySelectorAll('.card[data-id]'));
+  const dragged = cards.find(c => c.dataset.id === dragId);
+  if (!dragged) return;
+  // 插入到目标卡片位置
+  if (dragged.getBoundingClientRect().top < card.getBoundingClientRect().top) {
+    card.parentNode.insertBefore(dragged, card.nextSibling);
+  } else {
+    card.parentNode.insertBefore(dragged, card);
+  }
+  const visibleOrder = Array.from(container.querySelectorAll('.card[data-id]')).map(c => Number(c.dataset.id));
+  dragId = null;
+  try {
+    // 合并未在当前视图显示的待办，保持其后置顺序，保证全量排序稳定
+    const all = await pywebview.api.active();
+    const allIds = all.map(t => t.id);
+    const full = visibleOrder.concat(allIds.filter(id => !visibleOrder.includes(id)));
+    await pywebview.api.reorder(full);
+  } catch (_) {}
+  await render();
+});
+
+function cardArchive(t) {
+  return `<div class="card">
+    <div class="card-body">
+      <div class="card-title">${esc(t.title)}</div>
+      ${t.notes ? `<div class="card-notes">${esc(t.notes)}</div>` : ''}
+      <div class="card-meta"><span>✓ 完成于 ${esc(t.completed_at||'')}</span></div>
+    </div>
+    <div class="card-actions">
+      <button class="icon-btn restore" title="恢复为待办" onclick="restoreTodo(${t.id})"><svg><use href="#ic-restore"/></svg></button>
+      <button class="icon-btn del" title="彻底删除" onclick="deleteTodo(${t.id})"><svg><use href="#ic-del"/></svg></button>
+    </div>
+  </div>`;
+}
+
+function formatDue(s) {
+  // s: "2026-11-22 09:00:00"
+  if (!s) return '';
+  const parts = s.split(' ');
+  if (parts.length >= 2) return parts[0] + ' ' + parts[1].slice(0,5);
+  return s;
+}
+
+// ---------- 日历选择（仿 Windows 日历） ----------
+const pad2 = n => String(n).padStart(2, '0');
+function ymd(d) { return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.getDate())}`; }
+function parseYmd(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((s || '').trim());
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+}
+function setDateButton(target, value) {
+  const btn = $(target === 'start' ? 'fStartDate' : 'fEndDate');
+  btn.textContent = value || '选择日期';
+  btn.classList.toggle('placeholder', !value);
+}
+function openCalendar(target, anchor) {
+  state.calTarget = target;
+  state.calView = 'day';
+  const btn = $(target === 'start' ? 'fStartDate' : 'fEndDate');
+  const cur = parseYmd(btn.textContent);
+  const base = cur || new Date();
+  state.calYear = base.getFullYear();
+  state.calMonth = base.getMonth() + 1;
+  state.calSelected = cur ? ymd(cur) : null;
+  renderCalendar();
+  const pop = $('calPopup');
+  pop.classList.add('show');
+  const r = anchor.getBoundingClientRect();
+  const w = 282, h = pop.offsetHeight || 330;
+  let left = r.left, top = r.bottom + 6;
+  if (left + w > window.innerWidth - 12) left = window.innerWidth - w - 12;
+  if (top + h > window.innerHeight - 12) top = Math.max(12, r.top - h - 6);
+  pop.style.left = Math.max(12, left) + 'px';
+  pop.style.top = top + 'px';
+}
+function closeCalendar() {
+  $('calPopup').classList.remove('show');
+  state.calTarget = null;
+}
+function renderCalendar() {
+  const period = $('calPeriod'), body = $('calBody'), today = ymd(new Date());
+  if (state.calView === 'day') {
+    period.textContent = `${state.calYear}年 ${state.calMonth}月`;
+    let html = '<div class="cal-grid">' +
+      ['一','二','三','四','五','六','日'].map(d => `<div class="cal-week">${d}</div>`).join('');
+    const first = new Date(state.calYear, state.calMonth - 1, 1);
+    const offset = (first.getDay() + 6) % 7;  // 周一作为一周起点
+    const start = new Date(state.calYear, state.calMonth - 1, 1 - offset);
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+      const key = ymd(d), cls = ['cal-day'];
+      if (d.getMonth() + 1 !== state.calMonth) cls.push('other');
+      if (key === today) cls.push('today');
+      if (key === state.calSelected) cls.push('sel');
+      html += `<button type="button" class="${cls.join(' ')}" onclick="calPickDate('${key}')">${d.getDate()}</button>`;
+    }
+    body.innerHTML = html + '</div>';
+  } else if (state.calView === 'month') {
+    period.textContent = `${state.calYear}年`;
+    let html = '<div class="cal-cells">';
+    for (let m = 1; m <= 12; m++) {
+      html += `<button type="button" class="cal-cell${m === state.calMonth ? ' sel' : ''}" onclick="calPickMonth(${m})">${m}月</button>`;
+    }
+    body.innerHTML = html + '</div>';
+  } else {
+    const from = state.calYear - 5;
+    period.textContent = `${from} - ${from + 11}`;
+    let html = '<div class="cal-cells">';
+    for (let y = from; y < from + 12; y++) {
+      html += `<button type="button" class="cal-cell${y === state.calYear ? ' sel' : ''}" onclick="calPickYear(${y})">${y}</button>`;
+    }
+    body.innerHTML = html + '</div>';
+  }
+}
+function switchCalView() {
+  state.calView = state.calView === 'day' ? 'month' : state.calView === 'month' ? 'year' : 'day';
+  renderCalendar();
+}
+function calShift(delta) {
+  if (state.calView === 'day') {
+    const d = new Date(state.calYear, state.calMonth - 1 + delta, 1);
+    state.calYear = d.getFullYear(); state.calMonth = d.getMonth() + 1;
+  } else if (state.calView === 'month') {
+    state.calYear += delta;
+  } else {
+    state.calYear += delta * 12;
+  }
+  renderCalendar();
+}
+function calPickDate(value) {
+  state.calSelected = value;
+  setDateButton(state.calTarget, value);
+  closeCalendar();
+}
+function calPickMonth(m) { state.calMonth = m; state.calView = 'day'; renderCalendar(); }
+function calPickYear(y) { state.calYear = y; state.calView = 'month'; renderCalendar(); }
+function calGoToday() { calPickDate(ymd(new Date())); }
+
+// 浮层内部点击（含重绘后脱离 DOM 的按钮）统一在此截断，
+// 避免冒泡到 document 后被误判为“点击外部”而关闭日历。
+$('calPopup').addEventListener('click', e => e.stopPropagation());
+
+$('calPrev').addEventListener('click', () => calShift(-1));
+$('calNext').addEventListener('click', () => calShift(1));
+$('calToday').addEventListener('click', calGoToday);
+document.addEventListener('click', e => {
+  if (!$('calPopup').classList.contains('show')) return;
+  if (e.target.closest('#calPopup') || e.target.closest('.date-pick')) return;
+  // 兜底：重绘后脱离 DOM 的按钮，父链已断开，用坐标判断是否仍落在浮层内
+  const box = $('calPopup').getBoundingClientRect();
+  if (e.clientX >= box.left && e.clientX <= box.right &&
+      e.clientY >= box.top && e.clientY <= box.bottom) return;
+  closeCalendar();
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeCalendar(); });
+
+// ---------- 归档筛选（全部/今年/本月/本周/指定年/月/周） ----------
+function isoWeeksInYear(year) {
+  // ISO 年只有 52 或 53 周：看 12 月 28 日所在周
+  const d = new Date(year, 11, 28);
+  const day = (d.getDay() + 6) % 7; // 周一=0
+  d.setDate(d.getDate() - day + 3); // 移到该周周四
+  const jan4 = new Date(d.getFullYear(), 0, 4);
+  const jan4Day = (jan4.getDay() + 6) % 7;
+  jan4.setDate(jan4.getDate() - jan4Day + 3);
+  return Math.round((d - jan4) / (7 * 86400000)) + 1;
+}
+function mondayOfISOWeek(year, week) {
+  const jan4 = new Date(year, 0, 4);
+  const jan4Day = (jan4.getDay() + 6) % 7; // 周一=0
+  const monday = new Date(jan4);
+  monday.setDate(jan4.getDate() - jan4Day + (week - 1) * 7);
+  return monday;
+}
+function archiveRangeTip(flt) {
+  const now = new Date();
+  const y = flt.year || now.getFullYear();
+  if (flt.kind === 'year') return `${y} 年 1 月 1 日 — ${y} 年 12 月 31 日`;
+  if (flt.kind === 'month') {
+    const m = flt.month || 1;
+    const last = new Date(y, m, 0).getDate();
+    return `${y} 年 ${m} 月 1 日 — ${m} 月 ${last} 日`;
+  }
+  if (flt.kind === 'week') {
+    const w = Math.min(flt.week || 1, isoWeeksInYear(y));
+    const start = mondayOfISOWeek(y, w);
+    const end = new Date(start); end.setDate(start.getDate() + 6);
+    return `${ymd(start)} — ${ymd(end)}（ISO 周）`;
+  }
+  if (flt.kind === 'this_week') {
+    const day = (now.getDay() + 6) % 7;
+    const start = new Date(now); start.setDate(now.getDate() - day);
+    const end = new Date(start); end.setDate(start.getDate() + 6);
+    return `${ymd(start)} — ${ymd(end)}`;
+  }
+  if (flt.kind === 'this_month') {
+    const m = now.getMonth() + 1, last = new Date(now.getFullYear(), m, 0).getDate();
+    return `${now.getFullYear()} 年 ${m} 月 1 日 — ${m} 月 ${last} 日`;
+  }
+  if (flt.kind === 'this_year') return `${now.getFullYear()} 年 1 月 1 日 — 12 月 31 日`;
+  return '全部归档记录';
+}
+async function initArchiveFilter() {
+  const years = await pywebview.api.archive_years();
+  state.archiveYears = Array.isArray(years) ? years : [];
+  let f = await pywebview.api.get_setting('archive_filter');
+  if (!f || !f.kind) {
+    // 兼容旧版 archive_mode：week→本周，month→本月，all→全部
+    const old = await pywebview.api.get_setting('archive_mode');
+    f = old === 'week' ? { kind: 'this_week' } : old === 'all' ? { kind: 'all' } : { kind: 'this_month' };
+  }
+  state.archiveFilter = f;
+  state.archiveFilterLoaded = true;
+}
+async function persistArchiveFilter() {
+  await pywebview.api.set_setting('archive_filter', state.archiveFilter);
+  await pywebview.api.set_setting('archive_mode', 'all'); // 旧字段不再作为筛选依据
+}
+window.setArchiveKind = async (kind) => {
+  const y = state.archiveFilter?.year || new Date().getFullYear();
+  const f = { kind };
+  if (kind === 'year' || kind === 'month' || kind === 'week') {
+    f.year = y;
+    if (kind === 'month') f.month = state.archiveFilter?.month || new Date().getMonth() + 1;
+    if (kind === 'week') {
+      const iso = new Date(); const d = new Date(iso.getFullYear(), iso.getMonth(), iso.getDate());
+      const day = (d.getDay() + 6) % 7; d.setDate(d.getDate() - day + 3);
+      const jan4 = new Date(d.getFullYear(), 0, 4); const jd = (jan4.getDay() + 6) % 7;
+      jan4.setDate(jan4.getDate() - jd + 3);
+      f.week = Math.round((d - jan4) / (7 * 86400000)) + 1;
+    }
+  }
+  state.archiveFilter = f;
+  await persistArchiveFilter();
+  render();
+};
+window.setArchiveYear = async (y) => {
+  state.archiveFilter.year = y;
+  if (state.archiveFilter.kind === 'week')
+    state.archiveFilter.week = Math.min(state.archiveFilter.week || 1, isoWeeksInYear(y));
+  await persistArchiveFilter();
+  render();
+};
+window.setArchiveMonth = async (m) => {
+  state.archiveFilter.month = m;
+  await persistArchiveFilter();
+  render();
+};
+window.setArchiveWeek = async (w) => {
+  state.archiveFilter.week = w;
+  await persistArchiveFilter();
+  render();
+};
+// 标记完成：先弹窗（完成情况可选填写），确认后落库并移入归档。
+// afterDone 用于提醒弹窗：完成后还需标记该提醒已触发。
+function openComplete(id, afterDone) {
+  state.completingId = id;
+  state.completeAfter = afterDone || null;
+  $('fCompleteNotes').value = '';
+  pywebview.api.get(id).then(t => {
+    $('completeTodoName').textContent = t ? t.title : '';
+  });
+  $('completeOverlay').classList.add('show');
+  setTimeout(() => $('fCompleteNotes').focus(), 50);
+}
+window.completeTodo = (id) => openComplete(id);
+$('completeCancel').addEventListener('click', () => $('completeOverlay').classList.remove('show'));
+$('completeOverlay').addEventListener('click', e => {
+  if (e.target === $('completeOverlay')) $('completeOverlay').classList.remove('show');
+});
+$('completeOk').addEventListener('click', async () => {
+  const id = state.completingId;
+  if (!id) return;
+  const notes = $('fCompleteNotes').value.trim();
+  await pywebview.api.complete(id, notes);
+  $('completeOverlay').classList.remove('show');
+  state.completingId = null;
+  // 修复：完成后归档树缓存失效，切到归档页能立刻看到新记录
+  state.at.loaded = false;
+  if (state.completeAfter) { await state.completeAfter(); state.completeAfter = null; }
+  toast('已完成', '待办已移入归档');
+  render();
+});
+
+// 删除统一走二次确认弹窗
+function askConfirm(title, body, onOk) {
+  $('confirmTitle').textContent = title;
+  $('confirmBody').textContent = body;
+  $('confirmOverlay').classList.add('show');
+  $('confirmOk').onclick = async () => {
+    $('confirmOverlay').classList.remove('show');
+    await onOk();
+  };
+}
+$('confirmCancel').addEventListener('click', () => $('confirmOverlay').classList.remove('show'));
+$('confirmOverlay').addEventListener('click', e => {
+  if (e.target === $('confirmOverlay')) $('confirmOverlay').classList.remove('show');
+});
+
+window.deleteTodo = async (id) => {
+  const t = await pywebview.api.get(id);
+  askConfirm('确认删除', `确定要删除「${t ? t.title : '这条待办'}」吗？此操作不可撤销。`, async () => {
+    await pywebview.api.delete(id);
+    if (state.page === 'archive') { state.at.loaded = false; delete state.at.selected[id]; }
+    render();
+  });
+};
+window.restoreTodo = async (id) => {
+  await pywebview.api.restore(id);
+  if (state.page === 'archive') { state.at.loaded = false; delete state.at.selected[id]; }
+  render();
+};
+
+// ---------- 编辑弹窗 ----------
+// ---------- 重复配置动态表单 ----------
+const WEEKDAYS = ['周一','周二','周三','周四','周五','周六','周日'];
+function weekdayOptions(sel) {
+  return WEEKDAYS.map((w,i) => `<option value="${i}" ${i===sel?'selected':''}>${w}</option>`).join('');
+}
+function parseRepeatCfg(t) {
+  if (!t || !t.repeat_config) return {};
+  try { return JSON.parse(t.repeat_config) || {}; } catch (_) { return {}; }
+}
+// 渲染重复配置区。cfg 为已有配置（编辑时回填）；新建时留空由默认值填充。
+window.renderRepeatConfig = (cfg) => {
+  const box = $('repeatConfig');
+  if (!box) return;
+  cfg = cfg || {};
+  const rule = $('fRepeat') ? $('fRepeat').value : 'none';
+  if (rule === 'none') { box.innerHTML = ''; return; }
+  // 默认时分取当前起止时间输入框的时分
+  const defStart = ($('fStartTime') && $('fStartTime').value) || '09:00';
+  const defEnd = ($('fEndTime') && $('fEndTime').value) || '10:00';
+  const st = cfg.st || defStart, et = cfg.et || defEnd;
+  if (rule === 'daily') {
+    box.innerHTML = `
+      <div class="rc-row">
+        <span class="rc-label">每天</span>
+        <input type="time" id="rcSt" value="${esc(st)}">
+        <span class="rc-sep">至</span>
+        <input type="time" id="rcEt" value="${esc(et)}">
+      </div>
+      <div class="rc-tip">每天在该时间段重复，完成后自动生成下一天。</div>`;
+  } else if (rule === 'weekly') {
+    const sw = cfg.sw != null ? cfg.sw : 0, ew = cfg.ew != null ? cfg.ew : 4;
+    box.innerHTML = `
+      <div class="rc-row">
+        <span class="rc-label">开始</span>
+        <select id="rcSw">${weekdayOptions(sw)}</select>
+        <input type="time" id="rcSt" value="${esc(st)}">
+      </div>
+      <div class="rc-row">
+        <span class="rc-label">结束</span>
+        <select id="rcEw">${weekdayOptions(ew)}</select>
+        <input type="time" id="rcEt" value="${esc(et)}">
+      </div>
+      <div class="rc-tip">每周从开始周几到结束周几重复，完成后自动生成下一周。</div>`;
+  } else if (rule === 'monthly') {
+    const sd = cfg.sd || 1, ed = cfg.ed || sd;
+    box.innerHTML = `
+      <div class="rc-row">
+        <span class="rc-label">开始</span>
+        <input type="number" id="rcSd" min="1" max="31" value="${+sd}">
+        <span class="rc-sep">日</span>
+        <input type="time" id="rcSt" value="${esc(st)}">
+      </div>
+      <div class="rc-row">
+        <span class="rc-label">结束</span>
+        <input type="number" id="rcEd" min="1" max="31" value="${+ed}">
+        <span class="rc-sep">日</span>
+        <input type="time" id="rcEt" value="${esc(et)}">
+      </div>
+      <div class="rc-tip">每月这些日期重复，完成后自动生成下个月（日期超出当月天数时取月末）。</div>`;
+  }
+};
+function collectRepeatConfig() {
+  const rule = $('fRepeat') ? $('fRepeat').value : 'none';
+  if (rule === 'none') return '';
+  const g = id => $(id) ? $(id).value : '';
+  if (rule === 'daily') return JSON.stringify({ st: g('rcSt'), et: g('rcEt') });
+  if (rule === 'weekly') return JSON.stringify({ sw: +g('rcSw'), st: g('rcSt'), ew: +g('rcEw'), et: g('rcEt') });
+  if (rule === 'monthly') return JSON.stringify({ sd: +g('rcSd'), st: g('rcSt'), ed: +g('rcEd'), et: g('rcEt') });
+  return '';
+}
+// 选择变化时用空配置重建（保留默认时分）
+$('fRepeat').addEventListener('change', () => window.renderRepeatConfig());
+
+async function openEdit(id) {
+  state.editingId = id;
+  $('editErr').textContent = '';
+  let t = null;
+  if (id) t = await pywebview.api.get(id);
+  $('editTitle').textContent = id ? '编辑待办' : '新建待办';
+  $('fTitle').value = t ? t.title : '';
+  $('fNotes').value = t ? (t.notes||'') : '';
+  // 新建默认落在「今天」，这样默认视图（今天）里能立刻看到刚建的待办
+  const today = ymd(new Date());
+  const dueVal = (t && t.due_at) ? t.due_at : `${today} 10:00:00`;
+  const startVal = (t && t.start_at) ? t.start_at
+    : (t && t.due_at ? t.due_at : `${today} 09:00:00`);
+  setDateButton('start', startVal.slice(0, 10));
+  $('fStartTime').value = startVal.slice(11, 16) || '09:00';
+  setDateButton('end', dueVal.slice(0, 10));
+  $('fEndTime').value = dueVal.slice(11, 16) || '10:00';
+  $('fBefore').value = String(t ? t.remind_before : 0);
+  $('fRepeat').value = (t && t.repeat_rule) || 'none';
+  // 重复配置区：编辑时回填原配置，新建时用默认时分
+  window.renderRepeatConfig(t ? parseRepeatCfg(t) : {});
+  $('editOverlay').classList.add('show');
+  setTimeout(()=>$('fTitle').focus(), 50);
+}
+$('editCancel').addEventListener('click', () => $('editOverlay').classList.remove('show'));
+$('editOverlay').addEventListener('click', e => { if (e.target === $('editOverlay')) $('editOverlay').classList.remove('show'); });
+$('editSave').addEventListener('click', async () => {
+  $('editErr').textContent = '';
+  const title = $('fTitle').value.trim();
+  if (!title) { $('editErr').textContent = '标题不能为空'; return; }
+  const validDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s);
+  const sd = $('fStartDate').textContent.trim();
+  const st = $('fStartTime').value.trim() || '09:00';
+  const ed = $('fEndDate').textContent.trim();
+  const et = $('fEndTime').value.trim() || '09:00';
+  let start_at = null, due_at = null;
+  if (sd) {
+    if (!validDate(sd)) { $('editErr').textContent = '开始日期格式应为 年-月-日'; return; }
+    start_at = `${sd} ${st}:00`;
+  }
+  if (!ed || !validDate(ed)) { $('editErr').textContent = '请选择结束日期'; return; }
+  due_at = `${ed} ${et}:00`;
+  if (start_at && new Date(due_at.replace(/-/g, '/')) < new Date(start_at.replace(/-/g, '/'))) {
+    $('editErr').textContent = '结束时间不能早于开始时间'; return;
+  }
+  const data = {
+    id: state.editingId, title, notes: $('fNotes').value.trim(),
+    start_at, due_at, remind_before: +$('fBefore').value,
+    repeat_rule: $('fRepeat').value,
+    repeat_config: collectRepeatConfig(),
+  };
+  const err = await pywebview.api.save(data);
+  if (err) { $('editErr').textContent = err; return; }
+  $('editOverlay').classList.remove('show');
+  // 清空搜索词，否则新建/编辑后的待办会被残留的搜索条件过滤掉，看起来像“没保存”
+  clearTimeout(searchTimer);
+  state.search = '';
+  $('search').value = '';
+  toast('已保存', title);
+  render();
+});
+
+// ---------- 提醒弹窗 ----------
+window.showReminder = (payload) => {
+  state.remindData = payload;
+  const when = payload.start_at ? `${formatDue(payload.start_at)} → ${formatDue(payload.due_at)}` : formatDue(payload.due_at);
+  const kindTip = payload.rkind === 'start' ? '开始时间到了' : (payload.rkind === 'due' ? '结束时间到了' : '待办提醒');
+  const inProgress = !!payload.in_progress;
+  $('remindBody').innerHTML = `
+    <div style="font-size:19px;font-weight:600;margin-bottom:8px">${esc(payload.title)}</div>
+    <div style="font-size:12.5px;color:var(--text2)">${kindTip} · 时间：${esc(when)}</div>
+    ${inProgress ? `<div style="font-size:12px;color:#1D9E75;margin-top:6px;font-weight:600">● 进行中</div>` : ''}
+    ${payload.snooze_count ? `<div style="font-size:12px;color:var(--text3);margin-top:4px">已推迟 ${payload.snooze_count} 次</div>` : ''}
+    ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px">${esc(payload.notes)}</div>` : ''}`;
+  // 进行中的提醒：只能「推迟」或「已完成」，不再显示「进行中」
+  $('remindProgress').style.display = inProgress ? 'none' : '';
+  $('remindOverlay').classList.add('show');
+};
+$('remindProgress').addEventListener('click', async () => {
+  if (!state.remindData) return;
+  const rid = state.remindData.rid;
+  const tid = state.remindData.id;
+  await pywebview.api.set_in_progress(tid, true);
+  await pywebview.api.mark_triggered(rid);
+  $('remindOverlay').classList.remove('show');
+  state.remindData = null;
+  render();
+});
+$('remindSnooze').addEventListener('click', async () => {
+  if (!state.remindData) return;
+  await pywebview.api.snooze(state.remindData.rid, +$('snoozeMin').value);
+  $('remindOverlay').classList.remove('show');
+  state.remindData = null;
+  render();
+});
+$('remindDone').addEventListener('click', async () => {
+  if (!state.remindData) return;
+  const rid = state.remindData.rid;
+  const tid = state.remindData.id;
+  $('remindOverlay').classList.remove('show');
+  state.remindData = null;
+  // 同样走完成弹窗，可填写完成情况；确认后额外标记提醒已触发
+  openComplete(tid, async () => { await pywebview.api.mark_triggered(rid); });
+});
+
+// ---------- 设置页 ----------
+async function renderSettings() {
+  const auto = await pywebview.api.get_autostart();
+  const path = await pywebview.api.db_path();
+  $('content').innerHTML = `<div class="settings">
+    <div class="section">
+      <h3>常规</h3>
+      <div class="set-row">
+        <div class="info"><div class="t">开机自动启动</div><div class="d">登录 Windows 后自动在托盘运行</div></div>
+        <div class="toggle ${auto?'on':''}" onclick="toggleAutostart(this)"></div>
+      </div>
+    </div>
+    <div class="section">
+      <h3>数据管理</h3>
+      <div class="set-row">
+        <div class="info"><div class="t">备份数据</div><div class="d">把所有待办和归档导出为 .db 文件保存到本机</div></div>
+        <button class="btn" onclick="backupData()">备份</button>
+      </div>
+      <div class="set-row">
+        <div class="info"><div class="t">恢复数据</div><div class="d">从 .db 备份恢复，恢复前会自动备份当前数据</div></div>
+        <button class="btn" onclick="restoreData()">恢复</button>
+      </div>
+      <div id="dataStatus" class="data-status"></div>
+    </div>
+    <div class="section">
+      <h3>快捷键</h3>
+      <div class="path">Ctrl + Alt + N　新建待办<br>Ctrl + Alt + R　显示 / 隐藏窗口</div>
+    </div>
+    <div class="section">
+      <h3>关于</h3>
+      <div class="path">RemindMe v1.1 · 数据仅保存在本机，不联网上传<br>数据库位置：${esc(path)}</div>
+    </div>
+  </div>`;
+}
+window.backupData = async () => {
+  const r = await pywebview.api.backup();
+  $('dataStatus').textContent = r.msg || '';
+  $('dataStatus').className = 'data-status ' + (r.ok ? 'ok' : 'err');
+};
+window.restoreData = () => {
+  askConfirm('恢复数据', '将从备份文件恢复数据，覆盖当前所有待办和归档（覆盖前会自动备份当前数据）。确定继续吗？', async () => {
+    const r = await pywebview.api.restore();
+    if (r.ok) {
+      // 恢复后重新触发迁移并刷新界面
+      state.at.loaded = false;
+      render();
+    }
+    if (state.page === 'settings') {
+      $('dataStatus').textContent = r.msg || '';
+      $('dataStatus').className = 'data-status ' + (r.ok ? 'ok' : 'err');
+    }
+  });
+};
+window.toggleAutostart = async (el) => {
+  const on = await pywebview.api.toggle_autostart();
+  el.classList.toggle('on', on);
+  toast('开机自启', on ? '已开启' : '已关闭');
+};
+
+// ---------- 初始化 ----------
+window.addEventListener('pywebviewready', render);
+render();

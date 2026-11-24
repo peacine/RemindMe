@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RemindMe</title>
+<style>
+:root {
+  --accent: #0067C0;
+  --accent-hover: #005A9E;
+  --bg: #F3F3F3;
+  --card: #FFFFFF;
+  --card-hover: #FAFAFA;
+  --text: #1A1A1A;
+  --text2: #616161;
+  --text3: #9A9A9A;
+  --border: #E5E5E5;
+  --nav-bg: #EBEBEB;
+  --chip: #F0F0F0;
+  --shadow: none;
+  --radius: 6px;
+  --font: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020; --card: #2C2C2C; --card-hover: #343434;
+    --text: #F5F5F5; --text2: #B5B5B5; --text3: #808080;
+    --border: #3C3C3C; --nav-bg: #2A2A2A; --chip: #3A3A3A;
+    --shadow: none;
+  }
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+html, body { height:100%; overflow:hidden; }
+body {
+  font-family: var(--font); background: var(--bg); color: var(--text);
+  font-size: 14px; user-select:none;
+}
+.app { display:flex; height:100vh; }
+
+/* 侧边栏 */
+.nav {
+  width: 196px; flex:none; background:var(--nav-bg);
+  display:flex; flex-direction:column; padding: 22px 12px; gap:4px;
+  -webkit-app-region: drag;
+}
+.nav-item {
+  display:flex; align-items:center; gap:14px; padding:11px 14px;
+  border-radius:5px; cursor:pointer; font-size:14px; color:var(--text2);
+  transition: background .15s, color .15s; -webkit-app-region:no-drag;
+}
+.nav-item:hover { background: rgba(128,128,128,.12); }
+.nav-item.active { background: var(--accent); color:#fff; }
+.nav-item .ico { width:18px; text-align:center; font-size:16px; }
+.nav-item .badge {
+  margin-left:auto; background:rgba(128,128,128,.18); border-radius:4px;
+  padding:1px 8px; font-size:11px; font-weight:600;
+}
+.nav-item.active .badge { background:rgba(255,255,255,.25); }
+.nav-spacer { flex:1; }
+
+/* 主区 */
+.main { flex:1; display:flex; flex-direction:column; min-width:0; }
+.topbar {
+  display:flex; align-items:center; gap:12px; padding: 24px 32px 14px;
+}
+.topbar h1 { font-size:26px; font-weight:600; letter-spacing:-.3px; }
+.topbar .spacer { flex:1; }
+.search {
+  background:var(--card); border:1px solid var(--border); border-radius:5px;
+  padding:9px 14px; width:220px; font-size:13px; color:var(--text);
+  outline:none; transition:border-color .15s;
+}
+.search:focus { border-color:var(--accent); }
+.btn {
+  border:none; border-radius:5px; padding:9px 16px; font-size:13px;
+  font-family:var(--font); cursor:pointer; background:var(--chip);
+  color:var(--text); transition:background .15s;
+}
+.btn:hover { background:rgba(128,128,128,.18); }
+.btn:active { background:rgba(128,128,128,.26); }
+.btn.primary { background:var(--accent); color:#fff; font-weight:600; }
+.btn.primary:hover { background:var(--accent-hover); }
+.btn.small { padding:5px 12px; font-size:12px; }
+.btn.danger-solid { background:#E81123; color:#fff; font-weight:600; }
+.btn.danger-solid:hover { background:#C81120; }
+
+.content { flex:1; overflow-y:auto; padding: 4px 32px 90px; }
+.content::-webkit-scrollbar { width:8px; }
+.content::-webkit-scrollbar-thumb { background:rgba(128,128,128,.3); border-radius:4px; }
+
+/* 卡片 */
+.card {
+  background:var(--card); border:1px solid var(--border); border-radius:var(--radius);
+  padding:16px 18px; margin-bottom:10px; display:flex; gap:14px; align-items:flex-start;
+  transition:background .15s, border-color .15s;
+  animation: fadeIn .25s ease both;
+}
+.card:hover { border-color:var(--accent); background:var(--card-hover); }
+.card.overdue { border-left:3px solid #E24B4A; }
+.card.due-today { border-left:3px solid #EF9F27; }
+.card.dragging { opacity:.45; }
+.card.drag-over { border-top:2px solid var(--accent); }
+.repeat-badge {
+  display:inline-block; font-size:11px; font-weight:600; color:#534AB7; background:#EEEDFE;
+  border-radius:4px; padding:2px 7px; margin-left:6px; vertical-align:1px;
+}
+.due-tag.overdue { color:#E24B4A; font-weight:600; }
+.due-tag.today { color:#BA7517; font-weight:600; }
+@keyframes fadeIn { from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:none} }
+.card-body { flex:1; min-width:0; }
+.card-title { font-size:15px; font-weight:600; margin-bottom:5px; word-break:break-word; }
+.prog-badge {
+  display:inline-block; font-size:11px; font-weight:600; color:#fff; background:#1D9E75;
+  border-radius:4px; padding:2px 7px; margin-left:6px; vertical-align:1px;
+}
+.card-notes {
+  font-size:12.5px; color:var(--text2); margin-bottom:7px;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%;
+}
+.card-meta { font-size:12px; color:var(--text3); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+.card-actions { display:flex; gap:6px; align-items:center; flex:none; }
+.card > .card-actions { align-self:center; }
+.icon-btn {
+  border:none; cursor:pointer; padding:0;
+  width:30px;height:30px;border-radius:7px;
+  display:flex;align-items:center;justify-content:center;
+  transition:filter .15s;
+}
+.icon-btn svg { width:18px;height:18px;display:block; }
+.icon-btn:hover { filter:brightness(1.12); }
+.icon-btn:active { filter:brightness(.9); }
+.icon-btn.edit    { background:#378ADD; }
+.icon-btn.done    { background:#1D9E75; }
+.icon-btn.del     { background:#E24B4A; }
+.icon-btn.restore { background:#8A8F98; }
+
+/* 空状态 */
+.empty {
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  height: 60vh; color:var(--text3); gap:14px;
+}
+.empty .big { font-size:52px; opacity:.5; }
+.empty p { font-size:14px; }
+.empty .empty-new { margin-top:6px; padding:11px 22px; font-size:14px; border-radius:5px; }
+
+/* 筛选控制条 */
+.ctrlbar {
+  display:flex; align-items:center; gap:8px; margin-bottom:16px; flex-wrap:wrap;
+}
+.ctrlbar .label { font-size:12px; color:var(--text2); margin-right:2px; }
+.seg { display:flex; background:var(--chip); border-radius:5px; padding:3px; gap:2px; }
+.seg button {
+  border:none; background:transparent; color:var(--text2); padding:6px 14px;
+  border-radius:4px; cursor:pointer; font-size:12.5px; font-family:var(--font);
+  transition:all .15s;
+}
+.seg button.active { background:var(--card); color:var(--text); font-weight:600; }
+.ctrlbar .spacer { flex:1; }
+.ctrlbar .ctl-sel {
+  background:var(--chip); border:1px solid var(--border); border-radius:5px;
+  padding:7px 10px; font-size:12.5px; font-family:var(--font); color:var(--text); cursor:pointer;
+}
+.ctrlbar .ctl-sel:focus { outline:none; border-color:var(--accent); }
+.ctrlbar .range-tip { font-size:12px; color:var(--text3); }
+.scope-bar { padding: 0 32px 12px; margin-bottom:0; }
+
+/* 归档树：年 → 周/月 → 待办 */
+.atbar {
+  display:flex; align-items:center; gap:8px; margin-bottom:14px; flex-wrap:wrap;
+}
+.atbar .spacer { flex:1; }
+.at-count { font-size:12.5px; color:var(--text2); margin-right:4px; }
+.at-count b { color:var(--accent); font-size:14px; }
+.btn.small.danger { color:#E81123; }
+.btn.small.danger:hover { background:rgba(232,17,35,.12); }
+.at-year { background:var(--card); border:1px solid var(--border); border-radius:var(--radius); margin-bottom:12px; overflow:hidden; }
+.at-year-head {
+  display:flex; align-items:center; gap:10px; padding:12px 16px; cursor:pointer;
+  font-size:15px; background:var(--card);
+}
+.at-year-head:hover { background:var(--card-hover); }
+.at-caret { color:var(--text3); font-size:12px; display:inline-block; transition:transform .15s; }
+.at-caret.open { transform:rotate(90deg); }
+.at-num { font-size:11.5px; color:var(--text3); font-weight:400; }
+.at-year-body { border-top:1px solid var(--border); padding:10px 16px 14px; }
+.at-mode { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text2); margin-bottom:10px; }
+.at-mode button {
+  border:1px solid var(--border); background:var(--chip); color:var(--text2);
+  border-radius:4px; padding:4px 12px; font-size:12px; cursor:pointer; font-family:var(--font);
+}
+.at-mode button.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+.at-group { border:1px solid var(--border); border-radius:5px; margin-bottom:8px; overflow:hidden; }
+.at-group-head { display:flex; align-items:center; gap:8px; padding:9px 12px; background:var(--card-hover); }
+.at-group-head input[type=checkbox], .at-item input[type=checkbox] {
+  width:15px; height:15px; accent-color:var(--accent); cursor:pointer; flex:none;
+}
+.at-gname { display:flex; align-items:center; gap:8px; cursor:pointer; font-size:13.5px; font-weight:600; flex:1; }
+.at-range { font-size:11.5px; color:var(--text3); font-weight:400; }
+.at-items { border-top:1px solid var(--border); }
+.at-item {
+  display:flex; align-items:center; gap:10px; padding:9px 12px 9px 22px;
+  border-bottom:1px solid var(--border);
+}
+.at-item:last-child { border-bottom:none; }
+.at-item.picked { background:rgba(0,103,192,.06); }
+.at-item-main { flex:1; min-width:0; }
+.at-item-title { display:flex; align-items:center; gap:8px; font-size:13px; }
+.at-item-meta { font-size:11.5px; color:var(--text3); margin-top:3px; }
+.at-item-note { font-size:11.5px; color:var(--text2); margin-top:4px; line-height:1.5; word-break:break-word; }
+.at-item .card-actions { display:flex; gap:2px; }
+
+/* 悬浮新建按钮（内容区水平居中） */
+.fab {
+  position:fixed; left:calc(50% + 98px); transform:translateX(-50%); bottom:30px;
+  background:var(--accent); color:#fff;
+  border:none; border-radius:6px; padding:14px 26px; font-size:14px; font-weight:600;
+  cursor:pointer; font-family:var(--font);
+  transition:background .15s; z-index:50;
+}
+.fab:hover { background:var(--accent-hover); }
+.fab:active { background:var(--accent); }
+
+/* 弹窗 */
+.overlay {
+  position:fixed; inset:0; background:rgba(0,0,0,.4); display:none;
+  align-items:center; justify-content:center; z-index:50;
+}
+.overlay.show { display:flex; }
+.dialog {
+  background:var(--card); border:1px solid var(--border); border-radius:6px; padding:28px; width:440px; max-width:92vw;
+  animation:dlgIn .2s ease both;
+  max-height:90vh; overflow-y:auto;
+}
+@keyframes dlgIn { from{opacity:0} to{opacity:1} }
+.dialog h2 { font-size:19px; font-weight:600; margin-bottom:20px; }
+.field { margin-bottom:16px; }
+.field label { display:block; font-size:12.5px; font-weight:600; margin-bottom:7px; color:var(--text2); }
+.field input[type=text], .field input[type=time], .field textarea, .field select {
+  width:100%; background:var(--bg); border:1px solid var(--border); border-radius:5px;
+  padding:10px 12px; font-size:13.5px; font-family:var(--font); color:var(--text);
+  outline:none; transition:border-color .15s;
+}
+.field input:focus, .field textarea:focus, .field select:focus { border-color:var(--accent); }
+.field textarea { height:80px; resize:vertical; }
+.field .row { display:flex; gap:10px; }
+.field .row > * { flex:1; }
+.field .hint { font-size:11px; color:var(--text3); margin-top:5px; }
+.date-pick {
+  flex:1; text-align:left; background:var(--bg); border:1px solid var(--border);
+  border-radius:5px; padding:10px 12px; font-size:13.5px; font-family:var(--font);
+  color:var(--text); cursor:pointer; outline:none; transition:border-color .15s;
+}
+.date-pick:hover, .date-pick:focus { border-color:var(--accent); }
+.date-pick.placeholder { color:var(--text3); }
+
+/* 重复配置区 */
+.repeat-config { margin-top:10px; }
+.repeat-config:empty { display:none; }
+.rc-row {
+  display:flex; align-items:center; gap:8px; margin-top:8px;
+  padding:10px 12px; background:var(--bg); border:1px solid var(--border); border-radius:5px;
+}
+.rc-row .rc-label { font-size:12.5px; color:var(--text2); flex:none; min-width:34px; }
+.rc-row select, .rc-row input[type=time], .rc-row input[type=number] {
+  background:var(--card); border:1px solid var(--border); border-radius:4px;
+  padding:7px 9px; font-size:13px; font-family:var(--font); color:var(--text); outline:none;
+}
+.rc-row select:focus, .rc-row input:focus { border-color:var(--accent); }
+.rc-row input[type=time] { width:104px; }
+.rc-row input[type=number] { width:64px; }
+.rc-sep { color:var(--text3); font-size:12px; flex:none; }
+.rc-tip { font-size:11px; color:var(--text3); margin-top:6px; }
+
+/* 日历浮层（仿 Windows 日历） */
+.cal-pop {
+  position:fixed; z-index:120; width:282px; display:none; padding:12px;
+  background:var(--card); border:1px solid var(--border); border-radius:6px;
+}
+.cal-pop.show { display:block; }
+.cal-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; }
+.cal-arrow, .cal-period {
+  border:none; background:transparent; color:var(--text); cursor:pointer;
+  border-radius:4px; font-family:var(--font);
+}
+.cal-arrow { width:28px; height:28px; font-size:18px; line-height:1; }
+.cal-arrow:hover, .cal-period:hover { background:rgba(128,128,128,.16); }
+.cal-period { font-size:13px; font-weight:600; padding:5px 9px; }
+.cal-grid { display:grid; grid-template-columns:repeat(7,1fr); gap:2px; }
+.cal-week { font-size:11px; color:var(--text3); text-align:center; padding:4px 0; }
+.cal-day {
+  height:32px; border:none; background:transparent; color:var(--text);
+  border-radius:4px; cursor:pointer; font-size:12.5px; font-family:var(--font);
+}
+.cal-day:hover { background:rgba(128,128,128,.16); }
+.cal-day.other { color:var(--text3); }
+.cal-day.today { box-shadow:inset 0 0 0 1px var(--accent); }
+.cal-day.sel { background:var(--accent); color:#fff; font-weight:600; }
+.cal-foot { border-top:1px solid var(--border); margin-top:8px; padding-top:8px; }
+.cal-foot .btn { width:100%; }
+.cal-cells { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; }
+.cal-cell {
+  border:none; background:transparent; color:var(--text); padding:8px 0;
+  border-radius:4px; cursor:pointer; font-size:12.5px; font-family:var(--font);
+}
+.cal-cell:hover { background:rgba(128,128,128,.16); }
+.cal-cell.sel { background:var(--accent); color:#fff; font-weight:600; }
+.radios { display:flex; gap:16px; }
+.radios label { display:flex; align-items:center; gap:6px; font-weight:400; cursor:pointer; color:var(--text); }
+.dialog-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:24px; }
+.err { color:#E81123; font-size:12px; min-height:16px; margin-top:4px; }
+
+/* 设置页 */
+.settings { max-width:620px; }
+.settings .section {
+  background:var(--card); border:1px solid var(--border); border-radius:var(--radius);
+  padding:22px 24px; margin-bottom:14px;
+}
+.settings .section h3 { font-size:14px; font-weight:600; margin-bottom:18px; }
+.set-row { display:flex; align-items:center; padding:10px 0; gap:14px; }
+.set-row .info { flex:1; }
+.set-row .info .t { font-size:13.5px; }
+.set-row .info .d { font-size:11.5px; color:var(--text3); margin-top:3px; }
+.data-status { font-size:12.5px; margin-top:8px; min-height:16px; word-break:break-all; }
+.data-status.ok { color:#1D9E75; }
+.data-status.err { color:#E24B4A; }
+.toggle {
+  width:44px;height:24px;border-radius:12px;background:var(--text3);cursor:pointer;
+  position:relative;transition:background .2s;flex:none;
+}
+.toggle.on { background:var(--accent); }
+.toggle::after {
+  content:'';position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;
+  background:#fff;transition:left .2s;
+}
+.toggle.on::after { left:23px; }
+.path { font-size:11px; color:var(--text3); word-break:break-all; line-height:1.6; }
+
+/* Toast */
+.toast {
+  position:fixed; top:20px; right:20px; background:var(--card);
+  border:1px solid var(--border); border-left:4px solid var(--accent);
+  border-radius:5px; padding:14px 18px;
+  z-index:100; transform:translateX(calc(100% + 40px)); opacity:0; pointer-events:none;
+  transition:transform .3s ease, opacity .3s ease;
+  max-width:320px;
+}
+.toast.show { transform:none; opacity:1; pointer-events:auto; }
+.toast .tt { font-size:13px; font-weight:600; }
+.toast .tm { font-size:12px; color:var(--text2); margin-top:4px; }
+</style>
+</head>
+<body>
+<!-- 扁平化操作图标（方案B 色块填充）-->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="ic-edit" viewBox="0 0 24 24">
+    <g stroke="#fff" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 18l.8-4.3L15.4 3.1a1.5 1.5 0 0 1 2.1 0l1.4 1.4a1.5 1.5 0 0 1 0 2.1L8.3 17.2 4 18z"/>
+      <path d="M13.8 4.7l3.5 3.5"/>
+    </g>
+  </symbol>
+  <symbol id="ic-done" viewBox="0 0 24 24">
+    <path d="M5 12.5l4.6 4.6L19 7.7" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="ic-del" viewBox="0 0 24 24">
+    <g stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 6.5h16"/>
+      <path d="M9.5 6.5V4.2h5v2.3"/>
+      <path d="M6.5 6.5l.9 12.3h9.2l.9-12.3"/>
+      <path d="M10.3 10v5.5M13.7 10v5.5"/>
+    </g>
+  </symbol>
+  <symbol id="ic-restore" viewBox="0 0 24 24">
+    <g stroke="#fff" stroke-width="2.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 11a8 8 0 1 1 2.2 6.2"/>
+      <path d="M4 5.5V11h5.5"/>
+    </g>
+  </symbol>
+</svg>
+<div class="app">
+  <aside class="nav">
+    <div class="nav-item active" data-page="todos"><span class="ico">☑</span> 待办 <span class="badge" id="navCount">0</span></div>
+    <div class="nav-item" data-page="archive"><span class="ico">▤</span> 归档</div>
+    <div class="nav-item" data-page="settings"><span class="ico">⚙</span> 设置</div>
+    <div class="nav-spacer"></div>
+  </aside>
+  <div class="main">
+    <div class="topbar">
+      <h1 id="pageTitle">待办</h1>
+      <div class="spacer"></div>
+      <input class="search" id="search" type="text" placeholder="搜索标题或备注…">
+    </div>
+    <div class="ctrlbar scope-bar" id="scopeBar">
+      <div class="seg">
+        <button class="active" id="scopeToday" onclick="setScope('today')">今天</button>
+        <button id="scopeWeek" onclick="setScope('week')">本周</button>
+        <button id="scopeAll" onclick="setScope('all')">全部</button>
+      </div>
+    </div>
+    <div class="content" id="content"></div>
+  </div>
+</div>
+
+<button class="fab" id="fab">＋ 新建待办</button>
+
+<!-- 待办编辑弹窗 -->
+<div class="overlay" id="editOverlay">
+  <div class="dialog">
+    <h2 id="editTitle">新建待办</h2>
+    <div class="field">
+      <label>标题 *</label>
+      <input type="text" id="fTitle" maxlength="200" placeholder="例如：产品需求评审">
+    </div>
+    <div class="field">
+      <label>备注</label>
+      <textarea id="fNotes" placeholder="补充说明（可选）"></textarea>
+    </div>
+    <div class="field">
+      <label>重复</label>
+      <select id="fRepeat" onchange="renderRepeatConfig()">
+        <option value="none">不重复</option>
+        <option value="daily">每天</option>
+        <option value="weekly">每周</option>
+        <option value="monthly">每月</option>
+      </select>
+      <div id="repeatConfig" class="repeat-config"></div>
+    </div>
+    <div class="field">
+      <label>开始时间（可选）</label>
+      <div class="row">
+        <button type="button" class="date-pick placeholder" id="fStartDate" onclick="openCalendar('start', this)">选择日期</button>
+        <input type="time" id="fStartTime" value="09:00">
+      </div>
+    </div>
+    <div class="field">
+      <label>结束时间（到期，精确到分钟）</label>
+      <div class="row">
+        <button type="button" class="date-pick" id="fEndDate" onclick="openCalendar('end', this)">选择日期</button>
+        <input type="time" id="fEndTime" value="10:00">
+      </div>
+    </div>
+    <div class="field">
+      <label>提前提醒</label>
+      <select id="fBefore">
+        <option value="0">准点提醒（0 分钟）</option>
+        <option value="5">提前 5 分钟</option>
+        <option value="10">提前 10 分钟</option>
+        <option value="15">提前 15 分钟</option>
+        <option value="30">提前 30 分钟</option>
+        <option value="60">提前 60 分钟</option>
+      </select>
+    </div>
+    <div class="err" id="editErr"></div>
+    <div class="dialog-actions">
+      <button class="btn" id="editCancel">取消</button>
+      <button class="btn primary" id="editSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 标记完成弹窗（完成情况可选填写） -->
+<div class="overlay" id="completeOverlay">
+  <div class="dialog" style="width:420px">
+    <h2>标记完成</h2>
+    <div id="completeTodoName" style="font-size:13.5px;color:var(--text2);margin:2px 0 14px;word-break:break-word"></div>
+    <div class="field">
+      <label>完成情况（可选）</label>
+      <textarea id="fCompleteNotes" placeholder="记录本次完成情况，便于日后回顾（可留空）"></textarea>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn" id="completeCancel">取消</button>
+      <button class="btn primary" id="completeOk">确认完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 提醒弹窗 -->
+<div class="overlay" id="remindOverlay">
+  <div class="dialog" style="width:420px">
+    <h2>⏰ 待办提醒</h2>
+    <div id="remindBody"></div>
+    <div class="field" style="margin-top:18px">
+      <label>推迟时长</label>
+      <select id="snoozeMin">
+        <option value="1">1 分钟后</option>
+        <option value="5" selected>5 分钟后</option>
+        <option value="10">10 分钟后</option>
+        <option value="30">30 分钟后</option>
+      </select>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn" id="remindProgress">进行中</button>
+      <button class="btn" id="remindSnooze">推迟</button>
+      <button class="btn primary" id="remindDone">已完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 删除确认弹窗 -->
+<div class="overlay" id="confirmOverlay">
+  <div class="dialog" style="width:380px">
+    <h2 id="confirmTitle">确认删除</h2>
+    <div id="confirmBody" style="font-size:13.5px;color:var(--text2);line-height:1.6"></div>
+    <div class="dialog-actions">
+      <button class="btn" id="confirmCancel">取消</button>
+      <button class="btn danger-solid" id="confirmOk">删除</button>
+    </div>
+  </div>
+</div>
+
+<!-- 日期选择日历（仿 Windows 日历浮层） -->
+<div class="cal-pop" id="calPopup">
+  <div class="cal-head">
+    <button type="button" class="cal-arrow" id="calPrev" title="上一个月">‹</button>
+    <button type="button" class="cal-period" id="calPeriod" onclick="switchCalView()" title="切换 日/月/年 视图">2026年 11月</button>
+    <button type="button" class="cal-arrow" id="calNext" title="下一个月">›</button>
+  </div>
+  <div id="calBody"></div>
+  <div class="cal-foot"><button type="button" class="btn small" id="calToday">回到今天</button></div>
+</div>
+
+
+<script src="app.js"></script>
+</body>
+</html>
