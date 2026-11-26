@@ -15,6 +15,7 @@ import ctypes
 import calendar
 import shutil
 import traceback
+import webbrowser
 from datetime import datetime, timedelta, date
 from pathlib import Path
 
@@ -112,6 +113,16 @@ def acquire_instance_lock():
         return mutex
     except Exception:
         return True  # 非 Windows 或 API 不可用时降级为不拦截
+
+def screen_size():
+    """返回主显示器逻辑宽高（与 pywebview 窗口坐标同一单位：DPI 未感知的逻辑像素）。
+    切勿在此调用 SetProcessDPIAware，否则 GetSystemMetrics 返回物理像素（如 3840），
+    与窗口逻辑坐标单位不一致，会把提醒窗定位到屏幕外。"""
+    try:
+        u = ctypes.windll.user32
+        return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    except Exception:
+        return 1707, 960
 
 def res_path(rel):
     if getattr(sys, "frozen", False):
@@ -258,6 +269,50 @@ class Database:
             return datetime(base_date.year, base_date.month, base_date.day, hh, mm)
         except Exception:
             return None
+
+    @classmethod
+    def first_occurrence(cls, rule, cfg, base=None):
+        """按重复配置推算首条（落在当前周期）的 (start_at, due_at)。
+
+        重复待办在界面上隐藏了具体开始/结束日期，首条由配置决定：
+          daily:   今天 st → et
+          weekly:  本周一+sw 天 st → 本周一+ew 天 et（ew<sw 视为跨周）
+          monthly: 本月 sd 日 st → 本月 ed 日 et（ed<sd 视为跨月）
+        """
+        base = base or datetime.now()
+        cfg = cfg or {}
+        if rule == 'daily':
+            st = cfg.get('st', '09:00'); et = cfg.get('et', '10:00')
+            sd = cls._hm_to_dt(base.date(), st)
+            ed = cls._hm_to_dt(base.date(), et)
+            if ed and sd and ed <= sd:
+                ed += timedelta(days=1)
+            return sd, ed
+        if rule == 'weekly':
+            sw = int(cfg.get('sw', 0)); ew = int(cfg.get('ew', sw))
+            st = cfg.get('st', '09:00'); et = cfg.get('et', '18:00')
+            monday = base.date() - timedelta(days=base.weekday())
+            sd = cls._hm_to_dt(monday + timedelta(days=sw), st)
+            off = (ew - sw) % 7
+            ed = cls._hm_to_dt(monday + timedelta(days=sw + off), et)
+            if ed and sd and ed <= sd:
+                ed += timedelta(weeks=1)
+            return sd, ed
+        if rule == 'monthly':
+            sd = int(cfg.get('sd', 1)); ed = int(cfg.get('ed', sd))
+            st = cfg.get('st', '09:00'); et = cfg.get('et', '18:00')
+            y, m = base.year, base.month
+            last = calendar.monthrange(y, m)[1]
+            sdt = cls._hm_to_dt(date(y, m, min(sd, last)), st)
+            if ed >= sd:
+                edt = cls._hm_to_dt(date(y, m, min(ed, last)), et)
+            else:
+                y2 = y + (m // 12); m2 = m % 12 + 1
+                edt = cls._hm_to_dt(date(y2, m2, min(ed, calendar.monthrange(y2, m2)[1])), et)
+            if edt and sdt and edt <= sdt:
+                edt = sdt + timedelta(hours=1)
+            return sdt, edt
+        return None, None
 
     @classmethod
     def _next_occurrence(cls, rule, cfg, base=None):
@@ -425,6 +480,15 @@ class Database:
         before = t.get("remind_before", 0)
         rule = t.get("repeat_rule") or 'none'
         cfg = self._cfg_str(t.get("repeat_config"))
+        # 重复待办不显示起止日期，首条时间由配置推算（覆盖前端默认日期）
+        if rule != 'none' and cfg:
+            try:
+                c_obj = json.loads(cfg)
+            except Exception:
+                c_obj = {}
+            fs, fd = self.first_occurrence(rule, c_obj)
+            if fs and fd:
+                start, due = fs, fd
         with self.conn() as c:
             # 新待办置顶：取当前最小顺序再减 1
             row = c.execute("SELECT MIN(sort_order) m FROM todos").fetchone()
@@ -444,6 +508,14 @@ class Database:
         before = t.get("remind_before", 0)
         rule = t.get("repeat_rule") or 'none'
         cfg = self._cfg_str(t.get("repeat_config"))
+        if rule != 'none' and cfg:
+            try:
+                c_obj = json.loads(cfg)
+            except Exception:
+                c_obj = {}
+            fs, fd = self.first_occurrence(rule, c_obj)
+            if fs and fd:
+                start, due = fs, fd
         with self.conn() as c:
             c.execute("""UPDATE todos SET title=?,notes=?,start_at=?,due_at=?,priority=?,remind_before=?,repeat_rule=?,repeat_config=?
                 WHERE id=?""", (t["title"], t.get("notes",""), self._ts(start), self._ts(due),
@@ -520,6 +592,15 @@ class Database:
     def restore(self, tid):
         with self.conn() as c:
             c.execute("UPDATE todos SET status=0,completed_at=NULL,is_archived=0,complete_notes='',in_progress=0 WHERE id=?", (tid,))
+            # 恢复为待办后重建提醒，否则该待办不会再提醒
+            row = c.execute("SELECT * FROM todos WHERE id=?", (tid,)).fetchone()
+            if row:
+                t = dict(row)
+                self._rebuild(c, tid, self._dt(t.get("start_at")), self._dt(t.get("due_at")), t.get("remind_before", 0))
+
+    def update_complete_notes(self, tid, notes):
+        with self.conn() as c:
+            c.execute("UPDATE todos SET complete_notes=? WHERE id=?", (notes or "", tid))
 
     def set_in_progress(self, tid, value=True):
         with self.conn() as c:
@@ -588,6 +669,19 @@ def export_csv(items, path):
             w.writerow([t["title"], t["notes"] or "", t.get("complete_notes") or "",
                         t.get("start_at") or "", t["due_at"] or "",
                         t["completed_at"] or "", t["created_at"]])
+
+def export_txt(items, path):
+    """纯文本导出：字段用制表符分隔，便于复制到 Excel/记事本，中文不乱码。"""
+    lines = ["\t".join(["标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间", "创建时间"])]
+    for t in items:
+        cells = [t["title"], t["notes"] or "", t.get("complete_notes") or "",
+                 t.get("start_at") or "", t["due_at"] or "",
+                 t["completed_at"] or "", t["created_at"]]
+        # 单元格内的换行/制表符替换为空格，保证一行一条记录
+        cells = [str(c).replace("\r", " ").replace("\n", " ").replace("\t", " ") for c in cells]
+        lines.append("\t".join(cells))
+    with open(path, "w", encoding="utf-8-sig") as f:
+        f.write("\n".join(lines))
 
 def export_excel(items, path):
     from openpyxl import Workbook
@@ -684,6 +778,9 @@ class Api:
     def complete(self, tid, notes=""):
         self._db.complete(tid, notes)
 
+    def update_complete_notes(self, tid, notes=""):
+        self._db.update_complete_notes(tid, notes)
+
     def set_in_progress(self, tid, value=True):
         self._db.set_in_progress(tid, value)
 
@@ -704,6 +801,42 @@ class Api:
 
     def mark_triggered(self, rid):
         self._db.mark_triggered(rid)
+
+    def hide_reminder(self):
+        """隐藏桌面提醒浮窗（提醒页内按钮调用）。"""
+        try:
+            if self._app.remind_win:
+                self._app.remind_win.hide()
+        except Exception as e:
+            _log("隐藏提醒窗失败: %s" % e)
+
+    def resize_reminder(self, height):
+        """调整桌面提醒浮窗高度（展开/收起完成情况输入框时调用，左上角固定）。"""
+        try:
+            if self._app.remind_win:
+                from webview.window import FixPoint
+                self._app.remind_win.resize(400, int(height), FixPoint.NORTH | FixPoint.WEST)
+        except Exception as e:
+            _log("调整提醒窗高度失败: %s" % e)
+
+    def open_url(self, url):
+        """用系统默认浏览器打开外部链接（备注/完成情况里的超链接）。"""
+        try:
+            url = (url or "").strip()
+            if not url:
+                return False
+            # 只允许常见网页协议，避免误触发本地文件或其它 scheme
+            low = url.lower()
+            if not (low.startswith("http://") or low.startswith("https://")):
+                if low.startswith("www."):
+                    url = "https://" + url
+                else:
+                    return False
+            webbrowser.open(url)
+            return True
+        except Exception as e:
+            _log("打开链接失败: %s" % e)
+            return False
 
     def get_setting(self, key):
         return load_settings().get(key)
@@ -752,8 +885,68 @@ class Api:
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
-    def restore(self):
-        """从用户选择的 .db 备份恢复；恢复前先把当前库另存为 .bak。"""
+    def choose_backup_dir(self):
+        """弹出文件夹选择框，返回选中的目录；取消返回空串。"""
+        window = webview.windows[0]
+        def show():
+            return window.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=False)
+        try:
+            native = window.native
+            if native.InvokeRequired:
+                from System import Func, Object
+                return native.Invoke(Func[Object](show))
+        except Exception as e:
+            _log(f"选择备份目录 UI 线程调度失败，回退直接调用: {e}")
+        try:
+            result = show()
+        except Exception as e:
+            _log(f"选择备份目录失败: {e}")
+            return ""
+        if not result:
+            return ""
+        return result if isinstance(result, str) else result[0]
+
+    def set_backup_dir(self, path):
+        s = load_settings(); s["backup_dir"] = path or ""; save_settings(s)
+
+    def set_auto_backup(self, enabled):
+        s = load_settings(); s["auto_backup"] = bool(enabled); save_settings(s)
+        return bool(enabled)
+
+    def get_backup_info(self):
+        """返回自动备份状态：是否开启、目录、上次备份时间。"""
+        s = load_settings()
+        return {
+            "enabled": bool(s.get("auto_backup", False)),
+            "dir": s.get("backup_dir", ""),
+            "last": s.get("last_backup", ""),
+        }
+
+    def auto_backup_tick(self):
+        """整点自动备份：由定时线程每小时调用一次。
+        仅当开启且目录有效时执行；同一小时只备份一次。"""
+        s = load_settings()
+        if not s.get("auto_backup"):
+            return
+        backup_dir = s.get("backup_dir", "")
+        if not backup_dir or not os.path.isdir(backup_dir):
+            _log(f"自动备份跳过：目录无效 ({backup_dir})")
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H")
+        if s.get("last_backup") == stamp:
+            return  # 本小时已备份
+        try:
+            path = os.path.join(backup_dir, f"RemindMe备份_{datetime.now():%Y%m%d_%H%M}.db")
+            shutil.copy2(DB_PATH, path)
+            s["last_backup"] = stamp
+            save_settings(s)
+            _log(f"自动备份成功：{path}")
+        except Exception as e:
+            _log(f"自动备份失败：{e}")
+
+    def restore_data(self):
+        """从用户选择的 .db 备份恢复；恢复前先把当前库另存为 .bak。
+        注意：不能命名为 restore，否则会覆盖上面的归档恢复 restore(tid)。"""
         result = self._choose_open_path()
         if not result:
             return {"ok": False, "msg": "已取消"}
@@ -782,8 +975,13 @@ class Api:
         """文件对话框必须在 UI 线程打开；JS API 默认在桥接线程执行。"""
         window = webview.windows[0]
         safe = "".join(ch for ch in label if ch not in '\\/:*?"<>|')
-        types = ('数据库文件 (*.db)',) if ext == 'db' else (
-            'CSV 文件 (*.csv)', 'Excel 文件 (*.xlsx)', 'PDF 文件 (*.pdf)')
+        if ext == 'db':
+            types = ('数据库文件 (*.db)',)
+        elif ext == 'txt':
+            # 当前格式放首位，避免保存对话框自动追加别的扩展名
+            types = ('TXT 文件 (*.txt)', 'Excel 文件 (*.xlsx)')
+        else:
+            types = ('Excel 文件 (*.xlsx)', 'TXT 文件 (*.txt)')
         def show():
             return window.create_file_dialog(
                 webview.SAVE_DIALOG,
@@ -799,18 +997,16 @@ class Api:
         return show()
 
     def _write_export(self, fmt, items, label):
-        ext = {"csv": "csv", "xlsx": "xlsx", "pdf": "pdf"}.get(fmt, "csv")
+        ext = {"xlsx": "xlsx", "txt": "txt"}.get(fmt, "xlsx")
         result = self._choose_save_path(ext, label)
         if not result:
             return {"ok": False, "msg": "已取消"}
         path = result if isinstance(result, str) else result[0]
         try:
-            if fmt == "csv":
-                export_csv(items, path)
-            elif fmt == "xlsx":
-                export_excel(items, path)
+            if fmt == "txt":
+                export_txt(items, path)
             else:
-                export_pdf(items, path)
+                export_excel(items, path)
             return {"ok": True, "msg": f"已导出 {label} 的 {len(items)} 条记录"}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
@@ -832,12 +1028,23 @@ class App:
     def __init__(self):
         self.db = Database()
         self.window = None
+        self.remind_win = None
         self.tray = None
         self.running = True
         self._hotkey_thread_id = None
 
     def make_icon(self):
-        return draw_bell_icon(64)
+        # 托盘图标直接复用 exe 的 icon.ico，保证两者始终一致；读取失败再降级为代码绘制。
+        try:
+            from PIL import Image as _Image
+            ico = _Image.open(res_path("icon.ico"))
+            sizes = sorted(ico.ico.sizes())
+            target = min(sizes, key=lambda s: abs(s[0] - 64)) if sizes else None
+            img = ico.ico.getimage(target) if target else ico.copy()
+            return img.convert("RGBA").resize((64, 64), _Image.LANCZOS)
+        except Exception as e:
+            _log(f"托盘读取 icon.ico 失败，降级为代码绘制: {e}")
+            return draw_bell_icon(64)
 
     def setup_hotkeys(self):
         """注册全局热键：Ctrl+Alt+N 新建待办，Ctrl+Alt+R 显示/隐藏窗口。
@@ -905,8 +1112,14 @@ class App:
         threading.Thread(target=self.tray.run, daemon=True).start()
 
     def _tray_show(self, *_):
-        if self.window:
-            self.window.show()
+        if not self.window:
+            return
+        # 从托盘单击唤起：确保窗口显示并置前（WinForms 下 show 内含 Show+Activate）
+        try:
+            self.window.restore()
+        except Exception:
+            pass
+        self.window.show()
 
     def _tray_new(self, *_):
         if self.window:
@@ -944,11 +1157,33 @@ class App:
                 for p in due:
                     self.db.mark_triggered(p["rid"])
                     self.notify("待办提醒", p["title"])
-                    if self.window:
-                        self.window.evaluate_js(f"showReminder({json.dumps(p, ensure_ascii=False)})")
+                    payload = json.dumps(p, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
+                    # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到
+                    if self.remind_win:
+                        try:
+                            self.remind_win.evaluate_js(f"showReminder({payload})")
+                            self.remind_win.show()
+                        except Exception as e:
+                            _log(f"桌面提醒窗显示失败，回退主窗口：{e}")
+                            if self.window:
+                                self.window.evaluate_js(f"showReminder({payload})")
+                    elif self.window:
+                        self.window.evaluate_js(f"showReminder({payload})")
             except Exception:
                 pass
             time.sleep(10)
+
+    def auto_backup_loop(self):
+        """每 60 秒检查一次，整点附近触发自动备份（auto_backup_tick 内部按小时去重）。"""
+        api = Api(self)
+        while self.running:
+            try:
+                # 整点后 5 分钟内执行，避免错过；tick 内部以小时戳去重
+                if datetime.now().minute < 5:
+                    api.auto_backup_tick()
+            except Exception as e:
+                _log(f"自动备份循环异常：{e}")
+            time.sleep(60)
 
 def main():
     setup_logging()
@@ -964,15 +1199,43 @@ def main():
         APP_NAME, html, js_api=api,
         width=1200, height=760, min_size=(900, 600),
         background_color="#F3F3F3", text_select=False)
-    # 点 X 时隐藏到托盘而不是退出
+    # 点 X 时按设置决定：默认隐藏到托盘，或真正退出。
+    # pywebview 约定：closing 回调返回 False 才取消关闭（True 表示继续关闭）。
     def on_closing():
-        app.window.hide()
-        return True  # 取消真正关闭
+        try:
+            close_action = load_settings().get("close_action", "tray")
+        except Exception:
+            close_action = "tray"
+        if close_action == "tray":
+            app.window.hide()
+            return False  # 取消真正关闭，仅隐藏到托盘
+        # 直接退出：走统一清理（热键线程 + 托盘 + 窗口）
+        app._tray_quit()
+        return True
     app.window.events.closing += on_closing
+
+    # 桌面右上角独立提醒浮窗：无边框、置顶、初始隐藏，与主窗口共享 api
+    remind_html = res_path(os.path.join("web", "reminder.html"))
+    sw, sh = screen_size()
+    rw, rh = 400, 300
+    app.remind_win = webview.create_window(
+        "待办提醒", remind_html, js_api=api,
+        width=rw, height=rh, x=sw - rw - 16, y=16,
+        frameless=True, on_top=True, hidden=True, resizable=False,
+        background_color="#FFFFFF", text_select=False)
+    def on_remind_closing():
+        # 提醒窗点关闭只隐藏，不销毁（返回 False 取消关闭）
+        try:
+            app.remind_win.hide()
+        except Exception:
+            pass
+        return False
+    app.remind_win.events.closing += on_remind_closing
 
     app.setup_tray()
     app.setup_hotkeys()
     threading.Thread(target=app.reminder_loop, daemon=True).start()
+    threading.Thread(target=app.auto_backup_loop, daemon=True).start()
     _log("进入 webview.start()")
     webview.start(private_mode=False)
     _log("webview.start() 已返回，程序退出")

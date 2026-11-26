@@ -95,9 +95,14 @@ body {
   transition:background .15s, border-color .15s;
   animation: fadeIn .25s ease both;
 }
-.card:hover { border-color:var(--accent); background:var(--card-hover); }
+.card:hover { background:var(--card-hover); }
+/* 默认只显示左侧状态色条；hover 时整条边框才显示状态色 */
 .card.overdue { border-left:3px solid #E24B4A; }
 .card.due-today { border-left:3px solid #EF9F27; }
+.card.upcoming { border-left:3px solid #1D9E75; }
+.card.overdue:hover  { border-color:#E24B4A; }
+.card.due-today:hover { border-color:#EF9F27; }
+.card.upcoming:hover { border-color:#1D9E75; }
 .card.dragging { opacity:.45; }
 .card.drag-over { border-top:2px solid var(--accent); }
 .repeat-badge {
@@ -105,7 +110,8 @@ body {
   border-radius:4px; padding:2px 7px; margin-left:6px; vertical-align:1px;
 }
 .due-tag.overdue { color:#E24B4A; font-weight:600; }
-.due-tag.today { color:#BA7517; font-weight:600; }
+.due-tag.due-today { color:#BA7517; font-weight:600; }
+.due-tag.upcoming { color:#1D9E75; font-weight:600; }
 @keyframes fadeIn { from{opacity:0;transform:translateY(6px)} to{opacity:1;transform:none} }
 .card-body { flex:1; min-width:0; }
 .card-title { font-size:15px; font-weight:600; margin-bottom:5px; word-break:break-word; }
@@ -115,8 +121,10 @@ body {
 }
 .card-notes {
   font-size:12.5px; color:var(--text2); margin-bottom:7px;
-  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%;
+  max-width:100%; word-break:break-word; line-height:1.5;
 }
+.text-link { color:var(--accent); text-decoration:underline; cursor:pointer; }
+.text-link:hover { opacity:.8; }
 .card-meta { font-size:12px; color:var(--text3); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
 .card-actions { display:flex; gap:6px; align-items:center; flex:none; }
 .card > .card-actions { align-self:center; }
@@ -152,9 +160,19 @@ body {
 .seg button {
   border:none; background:transparent; color:var(--text2); padding:6px 14px;
   border-radius:4px; cursor:pointer; font-size:12.5px; font-family:var(--font);
-  transition:all .15s;
+  font-weight:600; transition:color .25s ease, transform .12s ease;
 }
-.seg button.active { background:var(--card); color:var(--text); font-weight:600; }
+.seg button.active { color:var(--text); }
+/* 今天/本周/全部：滑动高亮块（带轻微回弹） */
+.seg.switch-seg { position:relative; }
+.seg.switch-seg button { position:relative; z-index:1; }
+.seg.switch-seg button:active { transform:scale(.94); }
+.seg.switch-seg .seg-thumb {
+  position:absolute; top:3px; bottom:3px; left:0; width:0;
+  background:var(--card); border-radius:4px; box-shadow:0 1px 3px rgba(0,0,0,.14);
+  transform:translateX(0); pointer-events:none; z-index:0;
+  transition:transform .32s cubic-bezier(.34,1.3,.64,1), width .32s cubic-bezier(.34,1.3,.64,1);
+}
 .ctrlbar .spacer { flex:1; }
 .ctrlbar .ctl-sel {
   background:var(--chip); border:1px solid var(--border); border-radius:5px;
@@ -207,7 +225,6 @@ body {
 .at-item-title { display:flex; align-items:center; gap:8px; font-size:13px; }
 .at-item-meta { font-size:11.5px; color:var(--text3); margin-top:3px; }
 .at-item-note { font-size:11.5px; color:var(--text2); margin-top:4px; line-height:1.5; word-break:break-word; }
-.at-item .card-actions { display:flex; gap:2px; }
 
 /* 悬浮新建按钮（内容区水平居中） */
 .fab {
@@ -226,6 +243,23 @@ body {
   align-items:center; justify-content:center; z-index:50;
 }
 .overlay.show { display:flex; }
+/* 提醒：右上角卡片，不遮挡主界面；一直置顶时由用户决定何时关闭 */
+.overlay.remind-toast {
+  background:transparent; align-items:flex-start; justify-content:flex-end;
+  pointer-events:none; padding:16px 20px; z-index:60;
+}
+.overlay.remind-toast .dialog {
+  pointer-events:auto; position:relative; width:380px; max-width:92vw;
+  box-shadow:0 10px 40px rgba(0,0,0,.28);
+  animation:toastIn .28s cubic-bezier(.2,.9,.3,1.2) both;
+}
+@keyframes toastIn { from{opacity:0; transform:translateX(30px) scale(.96)} to{opacity:1; transform:none} }
+.remind-close {
+  position:absolute; top:10px; right:12px; width:26px; height:26px;
+  border:none; background:transparent; color:var(--text3); font-size:22px;
+  line-height:1; cursor:pointer; border-radius:5px;
+}
+.remind-close:hover { background:var(--chip); color:var(--text); }
 .dialog {
   background:var(--card); border:1px solid var(--border); border-radius:6px; padding:28px; width:440px; max-width:92vw;
   animation:dlgIn .2s ease both;
@@ -320,6 +354,47 @@ body {
 .set-row .info { flex:1; }
 .set-row .info .t { font-size:13.5px; }
 .set-row .info .d { font-size:11.5px; color:var(--text3); margin-top:3px; }
+/* Win11 风格下拉：触发器 + 独立浮层（参考 Windows 设置页缩放下拉） */
+.win-select { position:relative; flex:none; }
+.win-sel-btn {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  min-width:148px; height:30px; padding:3px 8px 3px 11px;
+  background:var(--card); border:1px solid var(--border); border-radius:5px;
+  color:var(--text); font-size:12.5px; font-family:var(--font); cursor:pointer;
+  transition:background .12s, border-color .12s;
+}
+.win-sel-btn:hover { background:var(--card-hover); }
+.win-sel-btn.open { border-color:var(--accent); }
+.win-sel-btn:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.win-sel-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.win-sel-arrow {
+  width:12px; height:12px; flex:none; fill:none; stroke:currentColor;
+  stroke-width:1.4; stroke-linecap:round; stroke-linejoin:round;
+  transition:transform .15s;
+}
+.win-sel-btn.open .win-sel-arrow { transform:rotate(180deg); }
+.win-sel-menu {
+  position:fixed; z-index:3000; min-width:160px; padding:4px;
+  background:var(--card); border:1px solid var(--border); border-radius:8px;
+  box-shadow:0 8px 24px rgba(0,0,0,.16), 0 2px 6px rgba(0,0,0,.08);
+  animation:winSelIn .12s ease-out both;
+}
+.win-sel-menu[hidden] { display:none; }
+.win-sel-option {
+  position:relative; display:flex; align-items:center; min-height:36px;
+  padding:0 10px 0 16px; border-radius:4px; color:var(--text);
+  font-size:12.5px; cursor:pointer; white-space:nowrap;
+}
+.win-sel-option:hover { background:rgba(128,128,128,.12); }
+.win-sel-option.selected { background:rgba(128,128,128,.10); }
+.win-sel-option.selected::before {
+  content:''; position:absolute; left:5px; top:8px; bottom:8px; width:3px;
+  border-radius:2px; background:var(--accent);
+}
+@keyframes winSelIn {
+  from { opacity:0; transform:translateY(-4px) scale(.985); }
+  to   { opacity:1; transform:none; }
+}
 .data-status { font-size:12.5px; margin-top:8px; min-height:16px; word-break:break-all; }
 .data-status.ok { color:#1D9E75; }
 .data-status.err { color:#E24B4A; }
@@ -390,10 +465,11 @@ body {
       <input class="search" id="search" type="text" placeholder="搜索标题或备注…">
     </div>
     <div class="ctrlbar scope-bar" id="scopeBar">
-      <div class="seg">
-        <button class="active" id="scopeToday" onclick="setScope('today')">今天</button>
-        <button id="scopeWeek" onclick="setScope('week')">本周</button>
-        <button id="scopeAll" onclick="setScope('all')">全部</button>
+      <div class="seg switch-seg" id="scopeSeg">
+        <span class="seg-thumb" id="scopeThumb"></span>
+        <button class="active" data-scope="today" id="scopeToday" onclick="setScope('today')">今天</button>
+        <button data-scope="week" id="scopeWeek" onclick="setScope('week')">本周</button>
+        <button data-scope="all" id="scopeAll" onclick="setScope('all')">全部</button>
       </div>
     </div>
     <div class="content" id="content"></div>
@@ -424,6 +500,7 @@ body {
       </select>
       <div id="repeatConfig" class="repeat-config"></div>
     </div>
+    <div id="timeFields">
     <div class="field">
       <label>开始时间（可选）</label>
       <div class="row">
@@ -437,6 +514,7 @@ body {
         <button type="button" class="date-pick" id="fEndDate" onclick="openCalendar('end', this)">选择日期</button>
         <input type="time" id="fEndTime" value="10:00">
       </div>
+    </div>
     </div>
     <div class="field">
       <label>提前提醒</label>
@@ -473,9 +551,21 @@ body {
   </div>
 </div>
 
-<!-- 提醒弹窗 -->
-<div class="overlay" id="remindOverlay">
-  <div class="dialog" style="width:420px">
+<!-- 只读详情弹窗（待办/归档双击事项展示） -->
+<div class="overlay" id="detailOverlay">
+  <div class="dialog" style="width:440px">
+    <h2 id="detailTitle">待办详情</h2>
+    <div id="detailBody" style="font-size:13px;color:var(--text2);line-height:1.7"></div>
+    <div class="dialog-actions">
+      <button class="btn primary" id="detailClose">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 提醒弹窗（右上角卡片） -->
+<div class="overlay remind-toast" id="remindOverlay">
+  <div class="dialog" style="width:400px">
+    <button class="remind-close" id="remindClose" title="关闭">×</button>
     <h2>⏰ 待办提醒</h2>
     <div id="remindBody"></div>
     <div class="field" style="margin-top:18px">
@@ -495,6 +585,22 @@ body {
   </div>
 </div>
 
+<!-- 编辑归档完成情况弹窗 -->
+<div class="overlay" id="archiveNoteOverlay">
+  <div class="dialog" style="width:420px">
+    <h2>编辑完成情况</h2>
+    <div id="archiveNoteTitle" style="font-size:13.5px;color:var(--text2);margin:2px 0 14px;word-break:break-word"></div>
+    <div class="field">
+      <label>完成情况</label>
+      <textarea id="fArchiveNote" placeholder="记录完成情况，便于日后回顾（可留空）"></textarea>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn" id="archiveNoteCancel">取消</button>
+      <button class="btn primary" id="archiveNoteOk">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- 删除确认弹窗 -->
 <div class="overlay" id="confirmOverlay">
   <div class="dialog" style="width:380px">
@@ -506,6 +612,9 @@ body {
     </div>
   </div>
 </div>
+
+<!-- Win11 风格下拉浮层（设置页复用） -->
+<div class="win-sel-menu" id="winSelMenu" hidden></div>
 
 <!-- 日期选择日历（仿 Windows 日历浮层） -->
 <div class="cal-pop" id="calPopup">

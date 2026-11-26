@@ -7,6 +7,8 @@ block_cipher = None
 datas = [
     ('web/index.html', 'web'),
     ('web/app.js', 'web'),
+    ('web/reminder.html', 'web'),
+    ('icon.ico', '.'),
 ]
 
 hiddenimports = []

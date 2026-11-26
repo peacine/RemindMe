@@ -2,12 +2,14 @@
 
 const $ = (id) => document.getElementById(id);
 let state = {
-  page: 'todos', search: '', editingId: null, remindData: null, completingId: null, completeAfter: null,
+  page: 'todos', search: '', editingId: null, remindData: null, remindHideTimer: null, completingId: null, completeAfter: null,
   scope: 'today', // 待办页视图：today=今天 / week=本周，默认今天；按 start_at 判定
   calTarget: null, calView: 'day', calYear: 0, calMonth: 0, calSelected: null,
   archiveFilter: null, archiveFilterLoaded: false, archiveYears: [],
   // 归档树：按年展开、每年按周/月分组、勾选批量操作
-  at: { items: null, openYears: {}, groupBy: {}, openGroups: {}, selected: {}, loaded: false }
+  at: { items: null, openYears: {}, groupBy: {}, openGroups: {}, selected: {}, loaded: false },
+  atRowClickTimer: null, archiveNoteId: null,
+  winSelects: {}, openWinSelect: null
 };
 
 function esc(s) {
@@ -15,6 +17,30 @@ function esc(s) {
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]));
 }
+
+// 把纯文本里的 URL 变成可点击链接；其余文本仍严格转义。
+// 支持 http(s):// 和 www. 开头；点击时阻止冒泡，交给后端用系统默认浏览器打开。
+function linkify(s) {
+  const raw = String(s ?? '');
+  // 先按 URL 切成片段，非 URL 片段 esc，URL 片段生成 <a>
+  const re = /(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
+  let html = '', last = 0, m;
+  while ((m = re.exec(raw)) !== null) {
+    html += esc(raw.slice(last, m.index)).replace(/\n/g, '<br>');
+    let url = m[0];
+    // 去掉结尾的中文/英文标点，避免把句号等算进链接
+    url = url.replace(/[.,;:!?，。；：！？、）)\]】>"']+$/, '');
+    const href = /^www\./i.test(url) ? 'https://' + url : url;
+    html += `<a href="#" class="text-link" data-url="${esc(href)}" onclick="openLink(event,this)">${esc(url)}</a>`;
+    last = m.index + m[0].length;
+  }
+  html += esc(raw.slice(last)).replace(/\n/g, '<br>');
+  return html;
+}
+window.openLink = (ev, el) => {
+  ev.preventDefault(); ev.stopPropagation();
+  if (window.pywebview && pywebview.api) pywebview.api.open_url(el.dataset.url);
+};
 
 // 右上角提示框已按需求关闭：保留函数签名以便各调用点无需改动，静默不显示。
 function toast(title, msg) { /* no-op */ }
@@ -30,36 +56,67 @@ document.querySelectorAll('.nav-item').forEach(el => {
     $('search').style.display = showTop ? '' : 'none';
     // 今天/本周切换栏只在待办页显示
     $('scopeBar').style.display = state.page === 'todos' ? '' : 'none';
+    if (state.page === 'todos') moveScopeThumb(state.scope, false);
     $('fab').style.display = 'none'; // 由 render() 按是否需要展示（空状态时按钮并入提示区）
     render();
   });
 });
 
-// ---------- 待办页 今天/本周 切换（按 start_at 判定）----------
+// ---------- 待办页 今天/本周/全部 切换（按 start_at 判定）----------
+// 滑动高亮块跟随当前选中项；animate=false 用于初始化/尺寸变化时直接定位，不播放动画
+function moveScopeThumb(scope, animate = true) {
+  const seg = $('scopeSeg'), thumb = $('scopeThumb');
+  if (!seg || !thumb || !seg.offsetParent) return; // 控件隐藏时跳过，避免定位到 0
+  const btn = seg.querySelector(`button[data-scope="${scope}"]`);
+  if (!btn) return;
+  if (!animate) thumb.style.transition = 'none';
+  thumb.style.width = btn.offsetWidth + 'px';
+  thumb.style.transform = `translateX(${btn.offsetLeft}px)`;
+  if (!animate) {
+    void thumb.offsetWidth; // 强制回流，随后恢复过渡，不影响下次点击动画
+    thumb.style.transition = '';
+  }
+}
 window.setScope = (scope) => {
   state.scope = scope;
   $('scopeToday').classList.toggle('active', scope === 'today');
   $('scopeWeek').classList.toggle('active', scope === 'week');
   $('scopeAll').classList.toggle('active', scope === 'all');
+  moveScopeThumb(scope);
   render();
 };
-// start_at 是否落在「今天」或「本周」（周一为一周起点，与归档 ISO 周一致）
-function inScope(t) {
+window.addEventListener('resize', () => moveScopeThumb(state.scope, false));
+// 待办是否落在「今天」或「本周」：按 [开始日, 结束日] 区间与视图范围是否相交判断。
+// 只要事项横跨今天（例如昨天开始、今天结束），今天视图就要展示。
+function currentScopeRange() {
   // 全部视图：不做任何筛选
-  if (state.scope === 'all') return true;
-  // 未设开始时间的待办：两个视图都显示，避免看不到
-  if (!t.start_at) return true;
-  const d = parseYmd(t.start_at.slice(0, 10));
-  if (!d) return true;
+  if (state.scope === 'all') return null;
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let from, to; // 视图范围 [from, to)，左闭右开
   if (state.scope === 'today') {
-    return d.getTime() === today.getTime();
+    from = today;
+    to = new Date(today); to.setDate(today.getDate() + 1);
+  } else {
+    const day = (today.getDay() + 6) % 7; // 周一=0
+    from = new Date(today); from.setDate(today.getDate() - day);
+    to = new Date(from); to.setDate(from.getDate() + 7);
   }
-  const day = (today.getDay() + 6) % 7; // 周一=0
-  const mon = new Date(today); mon.setDate(today.getDate() - day);
-  const sun = new Date(mon); sun.setDate(mon.getDate() + 7);
-  return d >= mon && d < sun;
+  return { from, to };
+}
+function inScope(t, range = currentScopeRange()) {
+  if (!range) return true;
+  const { from, to } = range;
+  // 事项区间：起点=开始日（无开始则视为无限早），终点=结束日后一天（无结束则视为无限晚）
+  const start = t.start_at ? parseYmd(t.start_at.slice(0, 10)) : null;
+  const due = t.due_at ? parseYmd(t.due_at.slice(0, 10)) : null;
+  const itemFrom = start || new Date(-8640000000000000);
+  let itemTo;
+  if (due) { itemTo = new Date(due); itemTo.setDate(itemTo.getDate() + 1); }
+  else itemTo = new Date(8640000000000000);
+  // 未设开始时间的待办：开始无限早，只要区间与视图相交就会命中；
+  // 但若只有 due 且在视图之前，则不应落入——区间相交判断已覆盖该情况。
+  return itemFrom < to && itemTo > from;
 }
 
 $('fab').addEventListener('click', () => openEdit(null));
@@ -93,7 +150,8 @@ async function render() {
   if (state.page === 'todos') {
     const all = await pywebview.api.active();
     if (seq !== renderSeq) return; // 已有更新的渲染请求，丢弃旧结果
-    let items = all.filter(inScope);
+    const range = currentScopeRange(); // 本次渲染只算一次，避免每个事项重复创建日期对象
+    let items = all.filter(t => inScope(t, range));
     if (state.search) items = items.filter(t => (t.title||'').toLowerCase().includes(state.search) || (t.notes||'').toLowerCase().includes(state.search));
     $('navCount').textContent = items.length;
     if (!items.length) {
@@ -153,9 +211,8 @@ async function renderArchiveTree(seq) {
     <button class="btn small" onclick="atSelectAll()">全选所有</button>
     <button class="btn small" onclick="atClearSelect()">清空选择</button>
     <div class="spacer"></div>
-    <button class="btn small" onclick="atExport('csv')">导出 CSV</button>
     <button class="btn small" onclick="atExport('xlsx')">导出 Excel</button>
-    <button class="btn small" onclick="atExport('pdf')">导出 PDF</button>
+    <button class="btn small" onclick="atExport('txt')">导出 TXT</button>
     <button class="btn small danger" onclick="atDeleteSelected()">删除选中</button>
   </div>`;
 
@@ -184,7 +241,7 @@ async function renderArchiveTree(seq) {
       </div>`;
     if (yOpen) {
       html += `<div class="at-year-body">
-        <div class="at-mode"><span>分组：</span>
+        <div class="at-mode">
           <button class="${mode==='week'?'active':''}" onclick="atSetGroupBy(${year},'week')">按周</button>
           <button class="${mode==='month'?'active':''}" onclick="atSetGroupBy(${year},'month')">按月</button>
         </div>`;
@@ -259,19 +316,32 @@ function atMonthRange(year, month) {
 }
 function atItemRow(t) {
   const picked = !!state.at.selected[t.id];
-  return `<div class="at-item ${picked?'picked':''}">
-    <input type="checkbox" class="at-icheck" ${picked?'checked':''} onchange="atToggleSelect(${t.id},this.checked)">
+  return `<div class="at-item ${picked?'picked':''}" title="单击选择，双击查看详情"
+      onclick="atRowClick(event,${t.id})" ondblclick="atRowDblClick(event,${t.id})">
+    <input type="checkbox" class="at-icheck" ${picked?'checked':''} onclick="event.stopPropagation()" onchange="atToggleSelect(${t.id},this.checked)">
     <div class="at-item-main">
       <div class="at-item-title">${esc(t.title)}</div>
       <div class="at-item-meta">完成于 ${esc(t.completed_at||'')}</div>
-      ${t.complete_notes ? `<div class="at-item-note">完成情况：${esc(t.complete_notes)}</div>` : ''}
+      ${t.complete_notes ? `<div class="at-item-note">完成情况：${linkify(t.complete_notes)}</div>` : ''}
     </div>
-    <div class="card-actions">
+    <div class="card-actions" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()">
+      <button class="icon-btn edit" title="编辑完成情况" onclick="openArchiveNote(${t.id})"><svg><use href="#ic-edit"/></svg></button>
       <button class="icon-btn restore" title="恢复为待办" onclick="restoreTodo(${t.id})"><svg><use href="#ic-restore"/></svg></button>
       <button class="icon-btn del" title="彻底删除" onclick="deleteTodo(${t.id})"><svg><use href="#ic-del"/></svg></button>
     </div>
   </div>`;
 }
+// 单击行：切换勾选（复选框本身有自己的 onchange，已 stopPropagation 避免重复触发）
+window.atRowClick = (e, id) => {
+  // 双击会先触发两次单击；用一个短延时区分，双击时取消单击的选择切换
+  clearTimeout(state.atRowClickTimer);
+  state.atRowClickTimer = setTimeout(() => atToggleSelect(id, !state.at.selected[id]), 200);
+};
+window.atRowDblClick = (e, id) => {
+  clearTimeout(state.atRowClickTimer); // 取消单击的选择切换
+  e.preventDefault();
+  showArchiveDetail(id);
+};
 
 window.atToggleYear = (year) => {
   state.at.openYears[year] = !state.at.openYears[year];
@@ -328,6 +398,13 @@ function dueState(t) {
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate()+1).getTime();
   if (due.getTime() < now) return { cls:'overdue', tag:'已逾期' };
+  // 未到开始时间：整条边框显示绿色（含今天晚些时候开始的）
+  if (t.start_at) {
+    const start = new Date(t.start_at.replace(/-/g,'/'));
+    if (!isNaN(start.getTime()) && start.getTime() > now) {
+      return { cls:'upcoming', tag: due.getTime() < tomorrow ? '今天到期' : '' };
+    }
+  }
   if (due.getTime() < tomorrow) return { cls:'due-today', tag:'今天到期' };
   return { cls:'', tag:'' };
 }
@@ -336,10 +413,10 @@ function cardTodo(t) {
   const when = t.start_at ? `${formatDue(t.start_at)} → ${due}` : due;
   const ds = dueState(t);
   const rep = REPEAT_LABEL[t.repeat_rule];
-  return `<div class="card ${ds.cls}" data-id="${t.id}" draggable="true" ondblclick="openEdit(${t.id})">
+  return `<div class="card ${ds.cls}" data-id="${t.id}" draggable="true" ondblclick="showTodoDetail(${t.id})">
     <div class="card-body">
       <div class="card-title">${esc(t.title)} ${t.in_progress ? `<span class="prog-badge">进行中</span>` : ''}${rep ? `<span class="repeat-badge">${rep}</span>` : ''}</div>
-      ${t.notes ? `<div class="card-notes">${esc(t.notes)}</div>` : ''}
+      ${t.notes ? `<div class="card-notes">${linkify(t.notes)}</div>` : ''}
       <div class="card-meta">
         <span class="due-tag ${ds.cls}">🕐 ${esc(when)}${ds.tag ? ` · ${ds.tag}` : ''}</span>
         ${t.remind_before ? `<span>提前 ${t.remind_before} 分钟</span>` : ''}
@@ -410,7 +487,7 @@ function cardArchive(t) {
   return `<div class="card">
     <div class="card-body">
       <div class="card-title">${esc(t.title)}</div>
-      ${t.notes ? `<div class="card-notes">${esc(t.notes)}</div>` : ''}
+      ${t.notes ? `<div class="card-notes">${linkify(t.notes)}</div>` : ''}
       <div class="card-meta"><span>✓ 完成于 ${esc(t.completed_at||'')}</span></div>
     </div>
     <div class="card-actions">
@@ -514,10 +591,40 @@ function calShift(delta) {
   }
   renderCalendar();
 }
+// 起止时间联动：改动一方后保证 开始 <= 结束（相等合法）
+function rangeVals() {
+  const toDt = (dateStr, hm) => {
+    const d = parseYmd(dateStr);
+    if (!d || !/^\d{2}:\d{2}$/.test(hm || '')) return null;
+    const [h, m] = hm.split(':').map(Number);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m);
+  };
+  return {
+    start: toDt($('fStartDate').textContent.trim(), $('fStartTime').value),
+    end: toDt($('fEndDate').textContent.trim(), $('fEndTime').value),
+  };
+}
+function syncStartChanged() {
+  const { start, end } = rangeVals();
+  if (start && end && start > end) {
+    setDateButton('end', ymd(start));
+    $('fEndTime').value = `${pad2(start.getHours())}:${pad2(start.getMinutes())}`;
+  }
+}
+function syncEndChanged() {
+  const { start, end } = rangeVals();
+  if (start && end && end < start) {
+    setDateButton('start', ymd(end));
+    $('fStartTime').value = `${pad2(end.getHours())}:${pad2(end.getMinutes())}`;
+  }
+}
 function calPickDate(value) {
+  const target = state.calTarget;
   state.calSelected = value;
-  setDateButton(state.calTarget, value);
+  setDateButton(target, value);
   closeCalendar();
+  if (target === 'start') syncStartChanged();
+  else if (target === 'end') syncEndChanged();
 }
 function calPickMonth(m) { state.calMonth = m; state.calView = 'day'; renderCalendar(); }
 function calPickYear(y) { state.calYear = y; state.calView = 'month'; renderCalendar(); }
@@ -698,6 +805,29 @@ window.restoreTodo = async (id) => {
   render();
 };
 
+// 归档项编辑完成情况：仅通过编辑按钮触发（双击为只读详情）
+function openArchiveNote(id) {
+  state.archiveNoteId = id;
+  const t = (state.at.items || []).find(x => x.id === id);
+  $('archiveNoteTitle').textContent = t ? t.title : '';
+  $('fArchiveNote').value = t ? (t.complete_notes || '') : '';
+  $('archiveNoteOverlay').classList.add('show');
+  setTimeout(() => $('fArchiveNote').focus(), 50);
+}
+$('archiveNoteCancel').addEventListener('click', () => $('archiveNoteOverlay').classList.remove('show'));
+$('archiveNoteOverlay').addEventListener('click', e => {
+  if (e.target === $('archiveNoteOverlay')) $('archiveNoteOverlay').classList.remove('show');
+});
+$('archiveNoteOk').addEventListener('click', async () => {
+  const id = state.archiveNoteId;
+  if (!id) return;
+  await pywebview.api.update_complete_notes(id, $('fArchiveNote').value.trim());
+  $('archiveNoteOverlay').classList.remove('show');
+  state.archiveNoteId = null;
+  state.at.loaded = false; // 让归档树重新加载，显示更新后的完成情况
+  render();
+});
+
 // ---------- 编辑弹窗 ----------
 // ---------- 重复配置动态表单 ----------
 const WEEKDAYS = ['周一','周二','周三','周四','周五','周六','周日'];
@@ -714,6 +844,9 @@ window.renderRepeatConfig = (cfg) => {
   if (!box) return;
   cfg = cfg || {};
   const rule = $('fRepeat') ? $('fRepeat').value : 'none';
+  // 重复待办由配置决定时间，隐藏下方的开始/结束时间字段
+  const tf = $('timeFields');
+  if (tf) tf.style.display = (rule === 'none') ? '' : 'none';
   if (rule === 'none') { box.innerHTML = ''; return; }
   // 默认时分取当前起止时间输入框的时分
   const defStart = ($('fStartTime') && $('fStartTime').value) || '09:00';
@@ -771,6 +904,56 @@ function collectRepeatConfig() {
 }
 // 选择变化时用空配置重建（保留默认时分）
 $('fRepeat').addEventListener('change', () => window.renderRepeatConfig());
+// 起止时间输入框联动：调整一方后另一方自动收敛，保证开始 <= 结束
+$('fStartTime').addEventListener('change', syncStartChanged);
+$('fEndTime').addEventListener('change', syncEndChanged);
+
+// 只读详情：待办/归档双击事项展示，不提供编辑入口（编辑只走编辑按钮）
+function detailRepeatText(t) {
+  const rep = REPEAT_LABEL[t.repeat_rule] || '';
+  if (!rep) return '';
+  const c = parseRepeatCfg(t);
+  if (t.repeat_rule === 'daily') return `${rep} ${c.st||''} → ${c.et||''}`;
+  if (t.repeat_rule === 'weekly') return `${rep} 周${c.sw||''} ${c.st||''} → 周${c.ew||''} ${c.et||''}`;
+  if (t.repeat_rule === 'monthly') return `${rep} ${c.sd||''}日 ${c.st||''} → ${c.ed||''}日 ${c.et||''}`;
+  return rep;
+}
+function detailWhen(t) {
+  if (t.start_at) return `${formatDue(t.start_at)} → ${formatDue(t.due_at)}`;
+  return t.due_at ? formatDue(t.due_at) : '未设置';
+}
+async function showTodoDetail(id) {
+  const t = await pywebview.api.get(id);
+  if (!t) return;
+  const repText = detailRepeatText(t);
+  $('detailTitle').textContent = '待办详情';
+  $('detailBody').innerHTML = `
+    <div style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">${esc(t.title)}</div>
+    <div><b>状态：</b>${t.in_progress ? '进行中' : '待办'}</div>
+    <div><b>时间：</b>${esc(detailWhen(t))}</div>
+    ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
+    ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
+    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br>${linkify(t.notes)}</div>` : ''}`;
+  $('detailOverlay').classList.add('show');
+}
+async function showArchiveDetail(id) {
+  const t = await pywebview.api.get(id);
+  if (!t) return;
+  const repText = detailRepeatText(t);
+  $('detailTitle').textContent = '归档详情';
+  $('detailBody').innerHTML = `
+    <div style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">${esc(t.title)}</div>
+    <div><b>状态：</b>已完成归档</div>
+    <div><b>完成于：</b>${esc(t.completed_at || '')}</div>
+    <div><b>原时间：</b>${esc(detailWhen(t))}</div>
+    ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
+    ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
+    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br>${linkify(t.notes)}</div>` : ''}
+    ${t.complete_notes ? `<div style="margin-top:10px"><b>完成情况：</b><br>${linkify(t.complete_notes)}</div>` : ''}`;
+  $('detailOverlay').classList.add('show');
+}
+$('detailClose').addEventListener('click', () => $('detailOverlay').classList.remove('show'));
+$('detailOverlay').addEventListener('click', e => { if (e.target === $('detailOverlay')) $('detailOverlay').classList.remove('show'); });
 
 async function openEdit(id) {
   state.editingId = id;
@@ -845,17 +1028,33 @@ window.showReminder = (payload) => {
     <div style="font-size:12.5px;color:var(--text2)">${kindTip} · 时间：${esc(when)}</div>
     ${inProgress ? `<div style="font-size:12px;color:#1D9E75;margin-top:6px;font-weight:600">● 进行中</div>` : ''}
     ${payload.snooze_count ? `<div style="font-size:12px;color:var(--text3);margin-top:4px">已推迟 ${payload.snooze_count} 次</div>` : ''}
-    ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px">${esc(payload.notes)}</div>` : ''}`;
+    ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px">${linkify(payload.notes)}</div>` : ''}`;
   // 进行中的提醒：只能「推迟」或「已完成」，不再显示「进行中」
   $('remindProgress').style.display = inProgress ? 'none' : '';
   $('remindOverlay').classList.add('show');
+  // 按设置决定停留：flash=置顶5秒后自动消失；sticky=一直置顶直到手动处理
+  clearTimeout(state.remindHideTimer);
+  pywebview.api.get_setting('remind_stay').then(stay => {
+    if (stay === 'flash') {
+      state.remindHideTimer = setTimeout(() => {
+        $('remindOverlay').classList.remove('show');
+        state.remindData = null;
+      }, 5000);
+    }
+  }).catch(() => {});
 };
+$('remindClose').addEventListener('click', () => {
+  clearTimeout(state.remindHideTimer);
+  $('remindOverlay').classList.remove('show');
+  state.remindData = null;
+});
 $('remindProgress').addEventListener('click', async () => {
   if (!state.remindData) return;
   const rid = state.remindData.rid;
   const tid = state.remindData.id;
   await pywebview.api.set_in_progress(tid, true);
   await pywebview.api.mark_triggered(rid);
+  clearTimeout(state.remindHideTimer);
   $('remindOverlay').classList.remove('show');
   state.remindData = null;
   render();
@@ -863,6 +1062,7 @@ $('remindProgress').addEventListener('click', async () => {
 $('remindSnooze').addEventListener('click', async () => {
   if (!state.remindData) return;
   await pywebview.api.snooze(state.remindData.rid, +$('snoozeMin').value);
+  clearTimeout(state.remindHideTimer);
   $('remindOverlay').classList.remove('show');
   state.remindData = null;
   render();
@@ -871,16 +1071,129 @@ $('remindDone').addEventListener('click', async () => {
   if (!state.remindData) return;
   const rid = state.remindData.rid;
   const tid = state.remindData.id;
+  clearTimeout(state.remindHideTimer);
   $('remindOverlay').classList.remove('show');
   state.remindData = null;
   // 同样走完成弹窗，可填写完成情况；确认后额外标记提醒已触发
   openComplete(tid, async () => { await pywebview.api.mark_triggered(rid); });
 });
 
+// ---------- Win11 风格下拉 ----------
+// 触发器和浮层都在 DOM 里自行绘制，浮层挂到 body 并使用 fixed 定位，
+// 这样不会被设置页滚动容器裁切；值仍由 state.winSelects 统一管理。
+function winSelectHtml(id, def) {
+  state.winSelects[id] = def;
+  const cur = def.options.find(o => o.value === def.value);
+  return `<div class="win-select" data-ws-wrap="${esc(id)}">
+    <button type="button" class="win-sel-btn" data-ws="${esc(id)}"
+            aria-haspopup="listbox" aria-expanded="false"
+            onclick="toggleWinSelect(event, '${esc(id)}')">
+      <span class="win-sel-label">${esc(cur ? cur.label : '')}</span>
+      <svg class="win-sel-arrow" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
+    </button>
+  </div>`;
+}
+
+function closeWinSelect() {
+  if (!state.openWinSelect) return; // 全局 click/scroll/resize 高频触发时避免无意义 DOM 写入
+  const menu = $('winSelMenu');
+  if (menu) { menu.hidden = true; menu.innerHTML = ''; }
+  if (state.openWinSelect) {
+    const btn = document.querySelector(`.win-sel-btn[data-ws="${state.openWinSelect}"]`);
+    if (btn) { btn.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); }
+  }
+  state.openWinSelect = null;
+}
+
+window.toggleWinSelect = (ev, id) => {
+  ev.stopPropagation();
+  if (state.openWinSelect === id) { closeWinSelect(); return; }
+  closeWinSelect();
+  const def = state.winSelects[id];
+  const btn = ev.currentTarget;
+  const menu = $('winSelMenu');
+  if (!def || !btn || !menu) return;
+
+  menu.innerHTML = def.options.map(o => `
+    <div class="win-sel-option ${o.value === def.value ? 'selected' : ''}"
+         data-value="${esc(o.value)}" data-label="${esc(o.label)}"
+         role="option" tabindex="0"
+         aria-selected="${o.value === def.value ? 'true' : 'false'}">${esc(o.label)}</div>`).join('');
+
+  const r = btn.getBoundingClientRect();
+  menu.hidden = false;
+  menu.style.width = '';
+  const width = Math.max(menu.offsetWidth, r.width);
+  menu.style.width = width + 'px';
+  const height = menu.offsetHeight;
+  const gap = 4;
+  let left = r.left;
+  let top = r.bottom + gap;
+  if (top + height > window.innerHeight - 8) top = Math.max(8, r.top - height - gap);
+  if (left + width > window.innerWidth - 8) left = window.innerWidth - width - 8;
+  left = Math.max(8, left);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+
+  btn.classList.add('open');
+  btn.setAttribute('aria-expanded', 'true');
+  state.openWinSelect = id;
+
+  menu.querySelectorAll('.win-sel-option').forEach(opt => {
+    const pick = () => {
+      const value = opt.dataset.value;
+      def.value = value;
+      const labelNode = btn.querySelector('.win-sel-label');
+      if (labelNode) labelNode.textContent = opt.dataset.label;
+      closeWinSelect();
+      if (def.onChange) window[def.onChange](value);
+    };
+    opt.addEventListener('click', ev2 => { ev2.stopPropagation(); pick(); });
+    opt.addEventListener('keydown', ev2 => {
+      if (ev2.key === 'Enter' || ev2.key === ' ') { ev2.preventDefault(); pick(); }
+    });
+  });
+
+  (menu.querySelector('.win-sel-option.selected') || menu.querySelector('.win-sel-option'))?.focus();
+};
+
+document.addEventListener('click', ev => {
+  if (!ev.target.closest('.win-select, .win-sel-menu')) closeWinSelect();
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && state.openWinSelect) {
+    const id = state.openWinSelect;
+    closeWinSelect();
+    document.querySelector(`.win-sel-btn[data-ws="${id}"]`)?.focus();
+    return;
+  }
+  if (state.openWinSelect && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp')) {
+    const opts = Array.from($('winSelMenu').querySelectorAll('.win-sel-option'));
+    if (!opts.length) return;
+    const i = opts.indexOf(document.activeElement);
+    const next = ev.key === 'ArrowDown'
+      ? (i < 0 ? 0 : Math.min(opts.length - 1, i + 1))
+      : (i < 0 ? opts.length - 1 : Math.max(0, i - 1));
+    ev.preventDefault();
+    opts[next].focus();
+  }
+});
+document.addEventListener('scroll', closeWinSelect, true);
+window.addEventListener('resize', closeWinSelect);
+
 // ---------- 设置页 ----------
 async function renderSettings() {
-  const auto = await pywebview.api.get_autostart();
-  const path = await pywebview.api.db_path();
+  closeWinSelect();
+  // 这些读取互不依赖，并行发起，减少 JS ↔ Python 桥接的串行等待
+  const [auto, path, closeActionRaw, remindStayRaw, backupInfo] = await Promise.all([
+    pywebview.api.get_autostart(),
+    pywebview.api.db_path(),
+    pywebview.api.get_setting('close_action'),
+    pywebview.api.get_setting('remind_stay'),
+    pywebview.api.get_backup_info()
+  ]);
+  const closeAction = closeActionRaw || 'tray';
+  const remindStay = remindStayRaw || 'sticky';
   $('content').innerHTML = `<div class="settings">
     <div class="section">
       <h3>常规</h3>
@@ -888,9 +1201,39 @@ async function renderSettings() {
         <div class="info"><div class="t">开机自动启动</div><div class="d">登录 Windows 后自动在托盘运行</div></div>
         <div class="toggle ${auto?'on':''}" onclick="toggleAutostart(this)"></div>
       </div>
+      <div class="set-row">
+        <div class="info"><div class="t">关闭窗口时</div><div class="d">点右上角 × 关闭主窗口时的行为</div></div>
+        ${winSelectHtml('closeAction', {
+          value: closeAction,
+          options: [
+            { value: 'tray', label: '最小化到托盘' },
+            { value: 'quit', label: '直接退出程序' }
+          ],
+          onChange: 'setCloseAction'
+        })}
+      </div>
+      <div class="set-row">
+        <div class="info"><div class="t">提醒停留</div><div class="d">右上角提醒出现后如何消失</div></div>
+        ${winSelectHtml('remindStay', {
+          value: remindStay,
+          options: [
+            { value: 'flash', label: '置顶 5 秒后自动消失' },
+            { value: 'sticky', label: '一直置顶（手动关闭）' }
+          ],
+          onChange: 'setRemindStay'
+        })}
+      </div>
     </div>
     <div class="section">
       <h3>数据管理</h3>
+      <div class="set-row">
+        <div class="info"><div class="t">自动备份</div><div class="d">每天整点自动备份一次到指定目录${backupInfo.dir ? `<br>当前目录：${esc(backupInfo.dir)}` : ''}${backupInfo.last ? `<br>上次备份：${esc(backupInfo.last)}` : ''}</div></div>
+        <div class="toggle ${backupInfo.enabled?'on':''}" onclick="toggleAutoBackup(this)"></div>
+      </div>
+      <div class="set-row" id="backupDirRow" style="${backupInfo.enabled?'':'display:none'}">
+        <div class="info"><div class="t">备份目录</div><div class="d">自动备份文件保存的位置</div></div>
+        <button class="btn" onclick="chooseBackupDir()">选择目录</button>
+      </div>
       <div class="set-row">
         <div class="info"><div class="t">备份数据</div><div class="d">把所有待办和归档导出为 .db 文件保存到本机</div></div>
         <button class="btn" onclick="backupData()">备份</button>
@@ -918,7 +1261,7 @@ window.backupData = async () => {
 };
 window.restoreData = () => {
   askConfirm('恢复数据', '将从备份文件恢复数据，覆盖当前所有待办和归档（覆盖前会自动备份当前数据）。确定继续吗？', async () => {
-    const r = await pywebview.api.restore();
+    const r = await pywebview.api.restore_data();
     if (r.ok) {
       // 恢复后重新触发迁移并刷新界面
       state.at.loaded = false;
@@ -935,7 +1278,34 @@ window.toggleAutostart = async (el) => {
   el.classList.toggle('on', on);
   toast('开机自启', on ? '已开启' : '已关闭');
 };
+window.setCloseAction = async (value) => {
+  await pywebview.api.set_setting('close_action', value);
+};
+window.setRemindStay = async (value) => {
+  await pywebview.api.set_setting('remind_stay', value);
+};
+window.toggleAutoBackup = async (el) => {
+  const info = await pywebview.api.get_backup_info();
+  if (!info.enabled && !info.dir) {
+    // 首次开启：先选目录
+    const dir = await pywebview.api.choose_backup_dir();
+    if (!dir) return; // 取消则不开启
+    await pywebview.api.set_backup_dir(dir);
+  }
+  const on = await pywebview.api.set_auto_backup(!info.enabled);
+  el.classList.toggle('on', on);
+  const row = $('backupDirRow');
+  if (row) row.style.display = on ? '' : 'none';
+  renderSettings();
+};
+window.chooseBackupDir = async () => {
+  const dir = await pywebview.api.choose_backup_dir();
+  if (!dir) return;
+  await pywebview.api.set_backup_dir(dir);
+  renderSettings();
+};
 
 // ---------- 初始化 ----------
 window.addEventListener('pywebviewready', render);
 render();
+moveScopeThumb(state.scope, false); // 首屏高亮块对准「今天」，无动画
