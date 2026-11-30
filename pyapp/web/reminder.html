@@ -24,9 +24,15 @@
   .notes { font-size:12.5px; color:#5f6672; margin-top:8px; word-break:break-word; }
   .text-link { color:#378ADD; text-decoration:underline; cursor:pointer; }
   .spacer { flex:1; }
-  .row { display:flex; align-items:center; gap:8px; margin-top:14px; }
-  .row select { flex:1; padding:7px 9px; border:1px solid #dfe3e8; border-radius:5px;
-                font-size:12.5px; font-family:inherit; color:#333; background:#fff; }
+  .row { display:flex; align-items:center; gap:6px; margin-top:14px; }
+  .row .pick-label { font-size:12px; color:#9aa0a8; flex:none; }
+  /* 推迟时长直接在窗内选，避免原生 select 下拉被无边框置顶窗裁切 */
+  .sm {
+    flex:1; padding:6px 0; border:1px solid #dfe3e8; border-radius:5px;
+    background:#fff; color:#5f6672; font-size:12px; font-family:inherit; cursor:pointer;
+  }
+  .sm:hover { background:#f5f7fa; }
+  .sm.sel { background:#378ADD; border-color:#378ADD; color:#fff; font-weight:600; }
   .btns { display:flex; gap:8px; margin-top:10px; }
   button.b { flex:1; padding:9px 0; border:1px solid #dfe3e8; border-radius:5px;
              background:#fff; color:#333; font-size:13px; font-family:inherit; cursor:pointer; }
@@ -49,13 +55,12 @@
   <div class="meta" id="meta"></div>
   <div id="extra"></div>
   <div class="spacer"></div>
-  <div class="row">
-    <select id="snoozeMin">
-      <option value="1">1 分钟后</option>
-      <option value="5" selected>5 分钟后</option>
-      <option value="10">10 分钟后</option>
-      <option value="30">30 分钟后</option>
-    </select>
+  <div class="row" id="snoozeRow">
+    <span class="pick-label">推迟</span>
+    <button type="button" class="sm" data-min="1">1 分钟</button>
+    <button type="button" class="sm sel" data-min="5">5 分钟</button>
+    <button type="button" class="sm" data-min="10">10 分钟</button>
+    <button type="button" class="sm" data-min="30">30 分钟</button>
   </div>
   <div class="btns">
     <button class="b" id="progress">进行中</button>
@@ -73,9 +78,20 @@
 <script>
 let data = null;
 let hideTimer = null;
+let snoozeMinutes = 5;
 const $ = id => document.getElementById(id);
+// 选中的推迟时长立即固定下来，避免浮窗关闭后再误操作同一次提醒
+document.querySelectorAll('#snoozeRow .sm').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    snoozeMinutes = +btn.dataset.min;
+    document.querySelectorAll('#snoozeRow .sm').forEach(function (b) {
+      b.classList.toggle('sel', b === btn);
+    });
+  });
+});
 function hide() {
   clearTimeout(hideTimer);
+  data = null; // 防止同一次提醒被重复推迟 / 重复完成
   if (window.pywebview && pywebview.api) {
     $('doneBox').style.display = 'none';
     pywebview.api.resize_reminder(300);
@@ -135,21 +151,25 @@ window.showReminder = function (p) {
 
 // 手动点右上角关闭：默认 5 分钟后再次提醒（推迟 5 分钟）
 $('close').addEventListener('click', async function () {
-  if (data && data.rid) {
-    try { await pywebview.api.snooze(data.rid, 5); } catch (e) {}
+  const rid = data && data.rid;
+  hide(); // 关闭即推迟 5 分钟；先清状态，避免连点重复推迟
+  if (rid) {
+    try { await pywebview.api.snooze(rid, 5); } catch (e) {}
   }
-  hide();
 });
 $('progress').addEventListener('click', async function () {
   if (!data) return;
-  await pywebview.api.set_in_progress(data.id, true);
-  await pywebview.api.mark_triggered(data.rid);
-  hide();
+  const tid = data.id, rid = data.rid;
+  hide(); // 先清状态，避免连点重复操作
+  // 由后端统一处理：关掉开始提醒，保留到期提醒到结束时间再弹。
+  await pywebview.api.set_in_progress(tid, true, rid);
 });
 $('snooze').addEventListener('click', async function () {
   if (!data) return;
-  await pywebview.api.snooze(data.rid, +$('snoozeMin').value);
-  hide();
+  const rid = data.rid;
+  const minutes = snoozeMinutes;
+  hide(); // 先清掉当前提醒，避免连点导致重复推迟
+  await pywebview.api.snooze(rid, minutes);
 });
 $('done').addEventListener('click', function () {
   $('doneBox').style.display = 'block';
@@ -161,10 +181,10 @@ $('doneCancel').addEventListener('click', function () {
 });
 $('doneOk').addEventListener('click', async function () {
   if (!data) return;
-  const notes = $('notes').value || '';
-  await pywebview.api.complete(data.id, notes);
-  await pywebview.api.mark_triggered(data.rid);
+  const tid = data.id, rid = data.rid, notes = $('notes').value || '';
   hide();
+  await pywebview.api.complete(tid, notes);
+  await pywebview.api.mark_triggered(rid);
 });
 
 document.addEventListener('keydown', function (e) {

@@ -7,8 +7,8 @@ let state = {
   calTarget: null, calView: 'day', calYear: 0, calMonth: 0, calSelected: null,
   archiveFilter: null, archiveFilterLoaded: false, archiveYears: [],
   // 归档树：按年展开、每年按周/月分组、勾选批量操作
-  at: { items: null, openYears: {}, groupBy: {}, openGroups: {}, selected: {}, loaded: false },
-  atRowClickTimer: null, archiveNoteId: null,
+  at: { items: null, openYears: {}, groupBy: {}, openGroups: {}, selected: {}, yearGroups: {}, loaded: false },
+  archiveNoteId: null, snoozeMinutes: 5,
   winSelects: {}, openWinSelect: null
 };
 
@@ -227,6 +227,7 @@ async function renderArchiveTree(seq) {
     return;
   }
 
+  at.yearGroups = {};
   for (const year of years) {
     const yearItems = items.filter(t => t.cy === year);
     if (!yearItems.length) continue;
@@ -234,8 +235,16 @@ async function renderArchiveTree(seq) {
     const mode = at.groupBy[year] || 'week';
     const gid = (key) => `${year}-${mode}-${key}`;
     const groups = atBuildGroups(yearItems, year, mode, gid);
+    at.yearGroups[year] = yearItems.map(t => t.id);
+    const yearPicked = yearItems.filter(t => sel[t.id]).length;
+    const yearAllPicked = yearPicked === yearItems.length;
     html += `<div class="at-year">
       <div class="at-year-head" onclick="atToggleYear(${year})">
+        <input type="checkbox" class="at-ycheck"
+          data-year="${year}" data-sel="${yearPicked}" data-total="${yearItems.length}"
+          ${yearAllPicked?'checked':''} onclick="event.stopPropagation()"
+          onchange="atToggleYearAll(${year},this.checked)"
+          aria-label="选择${year}年全部归档">
         <span class="at-caret ${yOpen?'open':''}">▸</span>
         <b>${year} 年</b><span class="at-num">${yearItems.length} 条</span>
       </div>`;
@@ -246,6 +255,8 @@ async function renderArchiveTree(seq) {
           <button class="${mode==='month'?'active':''}" onclick="atSetGroupBy(${year},'month')">按月</button>
         </div>`;
       for (const g of groups) {
+        // 分组已按时间倒序，首个分组即最新周/月，默认展开
+        if (at.openGroups[g.id] === undefined) at.openGroups[g.id] = (g === groups[0]);
         const gOpen = searching ? true : !!at.openGroups[g.id];
         const picked = g.items.filter(t => sel[t.id]).length;
         const allPicked = picked === g.items.length;
@@ -271,7 +282,7 @@ async function renderArchiveTree(seq) {
     html += `</div>`;
   }
   $('content').innerHTML = html;
-  document.querySelectorAll('input.at-gcheck').forEach(el => {
+  document.querySelectorAll('input.at-gcheck, input.at-ycheck').forEach(el => {
     el.indeterminate = +el.dataset.sel > 0 && +el.dataset.sel < +el.dataset.total;
   });
 }
@@ -283,7 +294,8 @@ function atBuildGroups(items, year, mode, gid) {
     if (key == null) continue;
     (map[key] || (map[key] = [])).push(t);
   }
-  const keys = Object.keys(map).map(Number).sort((a,b)=>a-b);
+  // 时间倒序：最新的一周 / 一个月排在最上面
+  const keys = Object.keys(map).map(Number).sort((a,b)=>b-a);
   return keys.map(k => ({
     key: k,
     id: gid(k),
@@ -316,9 +328,11 @@ function atMonthRange(year, month) {
 }
 function atItemRow(t) {
   const picked = !!state.at.selected[t.id];
-  return `<div class="at-item ${picked?'picked':''}" title="单击选择，双击查看详情"
-      onclick="atRowClick(event,${t.id})" ondblclick="atRowDblClick(event,${t.id})">
-    <input type="checkbox" class="at-icheck" ${picked?'checked':''} onclick="event.stopPropagation()" onchange="atToggleSelect(${t.id},this.checked)">
+  return `<div class="at-item ${picked?'picked':''}" data-id="${t.id}" title="单击复选框选择，双击查看详情"
+      ondblclick="atRowDblClick(event,${t.id})">
+    <input type="checkbox" class="at-icheck" ${picked?'checked':''}
+      onclick="event.stopPropagation()" ondblclick="event.stopPropagation()"
+      onchange="atToggleSelect(${t.id},this.checked)">
     <div class="at-item-main">
       <div class="at-item-title">${esc(t.title)}</div>
       <div class="at-item-meta">完成于 ${esc(t.completed_at||'')}</div>
@@ -331,14 +345,8 @@ function atItemRow(t) {
     </div>
   </div>`;
 }
-// 单击行：切换勾选（复选框本身有自己的 onchange，已 stopPropagation 避免重复触发）
-window.atRowClick = (e, id) => {
-  // 双击会先触发两次单击；用一个短延时区分，双击时取消单击的选择切换
-  clearTimeout(state.atRowClickTimer);
-  state.atRowClickTimer = setTimeout(() => atToggleSelect(id, !state.at.selected[id]), 200);
-};
+// 勾选/取消只由行首复选框负责；整行双击只打开只读详情，不改变选择状态。
 window.atRowDblClick = (e, id) => {
-  clearTimeout(state.atRowClickTimer); // 取消单击的选择切换
   e.preventDefault();
   showArchiveDetail(id);
 };
@@ -356,22 +364,55 @@ window.atToggleGroup = (gid) => {
   state.at.openGroups[gid] = !state.at.openGroups[gid];
   render();
 };
+// 勾选状态只影响复选框/半选/picked 样式/顶部计数，用局部 DOM 更新即可，
+// 避免每次勾选都全量重建整棵归档树（大归档量时明显卡顿）。
+function refreshArchiveSelection() {
+  const sel = state.at.selected;
+  const c = $('content');
+  if (!c) return;
+  const cnt = $('atSelCount');
+  if (cnt) cnt.textContent = Object.keys(sel).filter(k => sel[k]).length;
+  c.querySelectorAll('.at-item').forEach(row => {
+    const id = +row.dataset.id;
+    const on = !!sel[id];
+    row.classList.toggle('picked', on);
+    const box = row.querySelector('input.at-icheck');
+    if (box && box.checked !== on) box.checked = on;
+  });
+  c.querySelectorAll('input.at-gcheck, input.at-ycheck').forEach(el => {
+    const ids = el.classList.contains('at-gcheck')
+      ? ((state.at.groups && state.at.groups[el.dataset.gid]) || [])
+      : ((state.at.yearGroups && state.at.yearGroups[el.dataset.year]) || []);
+    let picked = 0;
+    for (const id of ids) if (sel[id]) picked++;
+    el.checked = ids.length > 0 && picked === ids.length;
+    el.indeterminate = picked > 0 && picked < ids.length;
+    el.dataset.sel = picked;
+    el.dataset.total = ids.length;
+  });
+}
 window.atToggleSelect = (id, on) => {
   if (on) state.at.selected[id] = true; else delete state.at.selected[id];
-  render();
+  refreshArchiveSelection();
 };
 window.atToggleGroupAll = (gid, on) => {
   const ids = (state.at.groups && state.at.groups[gid]) || [];
   for (const id of ids) { if (on) state.at.selected[id] = true; else delete state.at.selected[id]; }
-  render();
+  refreshArchiveSelection();
+};
+window.atToggleYearAll = (year, on) => {
+  const ids = (state.at.yearGroups && state.at.yearGroups[year]) || [];
+  for (const id of ids) { if (on) state.at.selected[id] = true; else delete state.at.selected[id]; }
+  refreshArchiveSelection();
 };
 window.atSelectAll = () => {
   for (const t of (state.at.items || [])) state.at.selected[t.id] = true;
-  render();
+  refreshArchiveSelection();
 };
-window.atClearSelect = () => { state.at.selected = {}; render(); };
+window.atClearSelect = () => { state.at.selected = {}; refreshArchiveSelection(); };
 window.selectedIds = () => Object.keys(state.at.selected).map(Number).filter(id => state.at.selected[id]);
 window.atExport = async (fmt) => {
+  fmt = fmt || 'xlsx';
   const ids = selectedIds();
   if (!ids.length) { toast('导出失败', '请先勾选要导出的归档记录'); return; }
   const r = await pywebview.api.export_ids(fmt, ids);
@@ -406,6 +447,13 @@ function dueState(t) {
     }
   }
   if (due.getTime() < tomorrow) return { cls:'due-today', tag:'今天到期' };
+  // 已开始但尚未结束（横跨今天之后）：进行中/跨天事项，蓝色
+  if (t.start_at) {
+    const start = new Date(t.start_at.replace(/-/g,'/'));
+    if (!isNaN(start.getTime()) && start.getTime() <= now) {
+      return { cls:'ongoing', tag:'' };
+    }
+  }
   return { cls:'', tag:'' };
 }
 function cardTodo(t) {
@@ -922,6 +970,13 @@ function detailWhen(t) {
   if (t.start_at) return `${formatDue(t.start_at)} → ${formatDue(t.due_at)}`;
   return t.due_at ? formatDue(t.due_at) : '未设置';
 }
+// 切换/关闭详情时清除文本选区，避免上一个详情的全选高亮带到下一个详情
+function clearDetailSelection() {
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.removeAllRanges) sel.removeAllRanges();
+  } catch (_) {}
+}
 async function showTodoDetail(id) {
   const t = await pywebview.api.get(id);
   if (!t) return;
@@ -934,6 +989,7 @@ async function showTodoDetail(id) {
     ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
     ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
     ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br>${linkify(t.notes)}</div>` : ''}`;
+  clearDetailSelection();
   $('detailOverlay').classList.add('show');
 }
 async function showArchiveDetail(id) {
@@ -950,11 +1006,11 @@ async function showArchiveDetail(id) {
     ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
     ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br>${linkify(t.notes)}</div>` : ''}
     ${t.complete_notes ? `<div style="margin-top:10px"><b>完成情况：</b><br>${linkify(t.complete_notes)}</div>` : ''}`;
+  clearDetailSelection();
   $('detailOverlay').classList.add('show');
 }
-$('detailClose').addEventListener('click', () => $('detailOverlay').classList.remove('show'));
-$('detailOverlay').addEventListener('click', e => { if (e.target === $('detailOverlay')) $('detailOverlay').classList.remove('show'); });
-
+$('detailClose').addEventListener('click', () => { clearDetailSelection(); $('detailOverlay').classList.remove('show'); });
+$('detailOverlay').addEventListener('click', e => { if (e.target === $('detailOverlay')) { clearDetailSelection(); $('detailOverlay').classList.remove('show'); } });
 async function openEdit(id) {
   state.editingId = id;
   $('editErr').textContent = '';
@@ -1018,6 +1074,13 @@ $('editSave').addEventListener('click', async () => {
 });
 
 // ---------- 提醒弹窗 ----------
+// 推迟时长按钮：在提醒卡片内直接选，无原生下拉浮层，不会被裁切
+document.querySelectorAll('#snoozeChips button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.snoozeMinutes = +btn.dataset.min;
+    document.querySelectorAll('#snoozeChips button').forEach(b => b.classList.toggle('sel', b === btn));
+  });
+});
 window.showReminder = (payload) => {
   state.remindData = payload;
   const when = payload.start_at ? `${formatDue(payload.start_at)} → ${formatDue(payload.due_at)}` : formatDue(payload.due_at);
@@ -1052,19 +1115,22 @@ $('remindProgress').addEventListener('click', async () => {
   if (!state.remindData) return;
   const rid = state.remindData.rid;
   const tid = state.remindData.id;
-  await pywebview.api.set_in_progress(tid, true);
-  await pywebview.api.mark_triggered(rid);
   clearTimeout(state.remindHideTimer);
   $('remindOverlay').classList.remove('show');
-  state.remindData = null;
+  state.remindData = null; // 先清状态，避免连点重复操作
+  // 后端会把开始提醒关掉，并把到期提醒重排到结束时间；这里不能再 mark_triggered，
+  // 否则提前弹出的到期提醒会被一并取消，到结束时间就不提醒了。
+  await pywebview.api.set_in_progress(tid, true, rid);
   render();
 });
 $('remindSnooze').addEventListener('click', async () => {
   if (!state.remindData) return;
-  await pywebview.api.snooze(state.remindData.rid, +$('snoozeMin').value);
+  const rid = state.remindData.rid;
+  const minutes = state.snoozeMinutes;
   clearTimeout(state.remindHideTimer);
   $('remindOverlay').classList.remove('show');
-  state.remindData = null;
+  state.remindData = null; // 先清状态，避免连点重复推迟
+  await pywebview.api.snooze(rid, minutes);
   render();
 });
 $('remindDone').addEventListener('click', async () => {

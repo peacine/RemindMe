@@ -602,12 +602,32 @@ class Database:
         with self.conn() as c:
             c.execute("UPDATE todos SET complete_notes=? WHERE id=?", (notes or "", tid))
 
-    def set_in_progress(self, tid, value=True):
+    def set_in_progress(self, tid, value=True, rid=None):
+        """进入进行中：开始提醒不再弹，到期提醒改到真正的结束时间再弹一次。
+
+        rid 为当前弹窗对应的提醒（提醒循环已先把它标记为已触发）：
+        若它是「提前提醒」先弹的到期提醒，这里会重新排到 due_at，
+        避免点了「进行中」后结束时间反而不再提醒。
+        """
         with self.conn() as c:
             c.execute("UPDATE todos SET in_progress=? WHERE id=?", (1 if value else 0, tid))
-            # 进入进行中后，开始提醒已无需再弹（结束提醒保留）
-            if value:
-                c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='start' AND is_triggered=0", (tid,))
+            if not value:
+                return
+            # 进行中后不再需要开始提醒
+            c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='start' AND is_triggered=0", (tid,))
+            row = c.execute("SELECT due_at FROM todos WHERE id=?", (tid,)).fetchone()
+            due = self._dt(row["due_at"]) if row else None
+            now = datetime.now()
+            if due and due > now:
+                # 结束时间未到：保留唯一一条到期提醒，并在结束时间准点弹出
+                cur = c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE todo_id=? AND kind='due'",
+                                (self._ts(due), tid))
+                if cur.rowcount == 0:  # 旧数据可能没有到期提醒，补一条
+                    c.execute("INSERT INTO reminders(todo_id,fire_at,kind) VALUES(?,?,'due')",
+                              (tid, self._ts(due)))
+            else:
+                # 结束时间已过（或没有结束时间）：不再重复弹出
+                c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='due'", (tid,))
 
     def due_reminders(self):
         now = self._ts(datetime.now())
@@ -682,6 +702,25 @@ def export_txt(items, path):
         lines.append("\t".join(cells))
     with open(path, "w", encoding="utf-8-sig") as f:
         f.write("\n".join(lines))
+
+def export_markdown(items, path):
+    """Markdown 表格导出；单元格里的换行转为 <br>，竖线转义，避免破坏表格。"""
+    head = ["标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间", "创建时间"]
+    def cell(v):
+        return str(v or "").replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", "<br>")
+    lines = ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] * len(head)) + "|"]
+    for t in items:
+        lines.append("| " + " | ".join(cell(t.get(k) or "") for k in
+            ("title", "notes", "complete_notes", "start_at", "due_at", "completed_at", "created_at")) + " |")
+    with open(path, "w", encoding="utf-8-sig") as f:
+        f.write("\n".join(lines))
+
+def export_json(items, path):
+    """JSON 导出：保留完整字段与换行，便于程序化处理。"""
+    keys = ("title", "notes", "complete_notes", "start_at", "due_at", "completed_at", "created_at")
+    data = [{k: t.get(k) or "" for k in keys} for t in items]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 def export_excel(items, path):
     from openpyxl import Workbook
@@ -781,8 +820,8 @@ class Api:
     def update_complete_notes(self, tid, notes=""):
         self._db.update_complete_notes(tid, notes)
 
-    def set_in_progress(self, tid, value=True):
-        self._db.set_in_progress(tid, value)
+    def set_in_progress(self, tid, value=True, rid=None):
+        self._db.set_in_progress(tid, value, rid)
 
     def delete(self, tid):
         self._db.delete(tid)
@@ -885,29 +924,45 @@ class Api:
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
+    @staticmethod
+    def _normalize_dir(path):
+        """把选择框可能返回的数组/.NET 集合统一成单个路径字符串。"""
+        if not path:
+            return ""
+        if isinstance(path, str):
+            return path
+        # pywebview 的文件夹选择经 .NET Invoke 返回时可能是 tuple/list
+        try:
+            first = path[0]
+            return first if isinstance(first, str) else str(first)
+        except Exception:
+            return str(path)
+
     def choose_backup_dir(self):
         """弹出文件夹选择框，返回选中的目录；取消返回空串。"""
         window = webview.windows[0]
         def show():
             return window.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=False)
+        result = None
         try:
             native = window.native
             if native.InvokeRequired:
                 from System import Func, Object
-                return native.Invoke(Func[Object](show))
+                result = native.Invoke(Func[Object](show))
+            else:
+                result = show()
         except Exception as e:
             _log(f"选择备份目录 UI 线程调度失败，回退直接调用: {e}")
-        try:
-            result = show()
-        except Exception as e:
-            _log(f"选择备份目录失败: {e}")
-            return ""
-        if not result:
-            return ""
-        return result if isinstance(result, str) else result[0]
+        if result is None:
+            try:
+                result = show()
+            except Exception as e:
+                _log(f"选择备份目录失败: {e}")
+                return ""
+        return self._normalize_dir(result)
 
     def set_backup_dir(self, path):
-        s = load_settings(); s["backup_dir"] = path or ""; save_settings(s)
+        s = load_settings(); s["backup_dir"] = self._normalize_dir(path); save_settings(s)
 
     def set_auto_backup(self, enabled):
         s = load_settings(); s["auto_backup"] = bool(enabled); save_settings(s)
@@ -918,7 +973,7 @@ class Api:
         s = load_settings()
         return {
             "enabled": bool(s.get("auto_backup", False)),
-            "dir": s.get("backup_dir", ""),
+            "dir": self._normalize_dir(s.get("backup_dir", "")),
             "last": s.get("last_backup", ""),
         }
 
@@ -928,10 +983,14 @@ class Api:
         s = load_settings()
         if not s.get("auto_backup"):
             return
-        backup_dir = s.get("backup_dir", "")
+        backup_dir = self._normalize_dir(s.get("backup_dir", ""))
         if not backup_dir or not os.path.isdir(backup_dir):
             _log(f"自动备份跳过：目录无效 ({backup_dir})")
             return
+        # 顺手把旧格式（数组）的目录规整成字符串，避免每次都走兼容分支
+        if s.get("backup_dir") != backup_dir:
+            s["backup_dir"] = backup_dir
+            save_settings(s)
         stamp = datetime.now().strftime("%Y%m%d_%H")
         if s.get("last_backup") == stamp:
             return  # 本小时已备份
@@ -975,13 +1034,20 @@ class Api:
         """文件对话框必须在 UI 线程打开；JS API 默认在桥接线程执行。"""
         window = webview.windows[0]
         safe = "".join(ch for ch in label if ch not in '\\/:*?"<>|')
+        all_types = {
+            'xlsx': 'Excel 文件 (*.xlsx)',
+            'csv': 'CSV 文件 (*.csv)',
+            'txt': 'TXT 文件 (*.txt)',
+            'md': 'Markdown 文件 (*.md)',
+            'json': 'JSON 文件 (*.json)',
+            'pdf': 'PDF 文件 (*.pdf)',
+        }
         if ext == 'db':
             types = ('数据库文件 (*.db)',)
-        elif ext == 'txt':
-            # 当前格式放首位，避免保存对话框自动追加别的扩展名
-            types = ('TXT 文件 (*.txt)', 'Excel 文件 (*.xlsx)')
         else:
-            types = ('Excel 文件 (*.xlsx)', 'TXT 文件 (*.txt)')
+            # 当前格式放首位，避免保存对话框自动追加别的扩展名
+            types = (all_types.get(ext, all_types['xlsx']),) + tuple(
+                v for k, v in all_types.items() if k != ext)
         def show():
             return window.create_file_dialog(
                 webview.SAVE_DIALOG,
@@ -997,17 +1063,18 @@ class Api:
         return show()
 
     def _write_export(self, fmt, items, label):
-        ext = {"xlsx": "xlsx", "txt": "txt"}.get(fmt, "xlsx")
-        result = self._choose_save_path(ext, label)
+        writers = {
+            "xlsx": export_excel, "csv": export_csv, "txt": export_txt,
+            "md": export_markdown, "json": export_json, "pdf": export_pdf,
+        }
+        fmt = fmt if fmt in writers else "xlsx"
+        result = self._choose_save_path(fmt, label)
         if not result:
             return {"ok": False, "msg": "已取消"}
         path = result if isinstance(result, str) else result[0]
         try:
-            if fmt == "txt":
-                export_txt(items, path)
-            else:
-                export_excel(items, path)
-            return {"ok": True, "msg": f"已导出 {label} 的 {len(items)} 条记录"}
+            writers[fmt](items, path)
+            return {"ok": True, "msg": f"已导出 {label} 的 {len(items)} 条记录（{fmt.upper()}）"}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
@@ -1032,6 +1099,7 @@ class App:
         self.tray = None
         self.running = True
         self._hotkey_thread_id = None
+        self._backup_checked_on_start = True
 
     def make_icon(self):
         # 托盘图标直接复用 exe 的 icon.ico，保证两者始终一致；读取失败再降级为代码绘制。
@@ -1174,16 +1242,65 @@ class App:
             time.sleep(10)
 
     def auto_backup_loop(self):
-        """每 60 秒检查一次，整点附近触发自动备份（auto_backup_tick 内部按小时去重）。"""
+        """启动时先补检查一次，之后每 60 秒检查，整点附近触发自动备份。
+        auto_backup_tick 内部按小时戳去重，同一小时不会重复备份。"""
         api = Api(self)
         while self.running:
             try:
-                # 整点后 5 分钟内执行，避免错过；tick 内部以小时戳去重
-                if datetime.now().minute < 5:
+                # 启动时/整点后 5 分钟内执行；tick 内部按小时去重
+                if self._backup_checked_on_start or datetime.now().minute < 5:
                     api.auto_backup_tick()
+                    self._backup_checked_on_start = False
             except Exception as e:
                 _log(f"自动备份循环异常：{e}")
             time.sleep(60)
+
+def titlebar_colorref():
+    """返回与侧边栏一致的标题栏颜色（COLORREF = 0x00BBGGRR）。"""
+    # CSS 中侧边栏 --nav-bg：浅色 #EBEBEB / 深色 #2A2A2A，跟随系统主题。
+    rgb = (0xEB, 0xEB, 0xEB)
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        winreg.CloseKey(key)
+        if not val:
+            rgb = (0x2A, 0x2A, 0x2A)
+    except Exception:
+        pass
+    r, g, b = rgb
+    return (b << 16) | (g << 8) | r
+
+
+def paint_titlebar(window):
+    """把原生标题栏染成与侧边栏一致；非 Windows 或老系统静默跳过。"""
+    if sys.platform != "win32":
+        return
+    hwnd = None
+    # 优先用 .NET 句柄；跨线程读取失败时按标题查找兜底。
+    try:
+        hwnd = int(window.native.Handle.ToInt64())
+    except Exception:
+        try:
+            hwnd = ctypes.windll.user32.FindWindowW(None, APP_NAME)
+        except Exception:
+            pass
+    if not hwnd:
+        return
+    try:
+        dwm = ctypes.windll.dwmapi
+        h = ctypes.c_void_p(hwnd)
+        # 先关 Mica 材质（DWMWA_SYSTEMBACKDROP_TYPE=38, 3=NONE），
+        # 否则系统会把标题栏颜色调和成偏蓝灰，与侧边栏不一致。
+        none = ctypes.c_uint32(3)
+        dwm.DwmSetWindowAttribute(h, 38, ctypes.byref(none), ctypes.sizeof(none))
+        value = ctypes.c_uint32(titlebar_colorref())
+        # DWMWA_CAPTION_COLOR = 35（Windows 11 21H2+）
+        dwm.DwmSetWindowAttribute(h, 35, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception as e:
+        _log(f"标题栏染色失败：{e}")
+
 
 def main():
     setup_logging()
@@ -1199,6 +1316,8 @@ def main():
         APP_NAME, html, js_api=api,
         width=1200, height=760, min_size=(900, 600),
         background_color="#F3F3F3", text_select=False)
+    # 窗口显示后把原生标题栏染成与左侧导航栏一致的颜色。
+    app.window.events.shown += paint_titlebar
     # 点 X 时按设置决定：默认隐藏到托盘，或真正退出。
     # pywebview 约定：closing 回调返回 False 才取消关闭（True 表示继续关闭）。
     def on_closing():
