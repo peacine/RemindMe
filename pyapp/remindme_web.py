@@ -12,6 +12,7 @@ import time
 import sqlite3
 import threading
 import ctypes
+import ctypes.wintypes
 import calendar
 import shutil
 import traceback
@@ -841,6 +842,75 @@ class Api:
     def mark_triggered(self, rid):
         self._db.mark_triggered(rid)
 
+    # ---- 自绘标题栏：主窗口控制 ----
+    def _win_hwnd(self):
+        try:
+            if not self._app.window:
+                return None
+            return int(self._app.window.native.Handle.ToInt64())
+        except Exception:
+            try:
+                u = ctypes.windll.user32
+                u.FindWindowW.restype = ctypes.c_void_p
+                return u.FindWindowW(None, APP_NAME)
+            except Exception:
+                return None
+
+    def win_minimize(self):
+        try:
+            hwnd = self._win_hwnd()
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 6)  # SW_MINIMIZE
+            elif self._app.window:
+                self._app.window.minimize()
+        except Exception as e:
+            _log("最小化失败: %s" % e)
+
+    def win_toggle_max(self):
+        """最大化/还原切换，返回切换后是否处于最大化（用 Win32 同步执行）。"""
+        try:
+            hwnd = self._win_hwnd()
+            if not hwnd:
+                return False
+            u = ctypes.windll.user32
+            u.IsZoomed.restype = ctypes.c_int
+            u.IsZoomed.argtypes = [ctypes.c_void_p]
+            was_max = bool(u.IsZoomed(ctypes.c_void_p(hwnd)))
+            # 最大化前按当前显示器重算工作区，任务栏在上/下/左/右都不会被遮住
+            if not was_max:
+                apply_maximized_bounds(self._app.window)
+            u.ShowWindow(ctypes.c_void_p(hwnd), 9 if was_max else 3)  # SW_RESTORE / SW_MAXIMIZE
+            if not was_max:
+                # 系统偶尔不认 MaximizedBounds（例如刚换过任务栏位置），兜底摆正
+                fit_maximized_window(self._app.window)
+            return not was_max
+        except Exception as e:
+            _log("最大化切换失败: %s" % e)
+            return False
+
+    def win_is_max(self):
+        try:
+            hwnd = self._win_hwnd()
+            if not hwnd:
+                return False
+            u = ctypes.windll.user32
+            u.IsZoomed.restype = ctypes.c_int
+            u.IsZoomed.argtypes = [ctypes.c_void_p]
+            return bool(u.IsZoomed(ctypes.c_void_p(hwnd)))
+        except Exception:
+            return False
+
+    def win_close(self):
+        """关闭主窗口：发 WM_CLOSE 走原生关闭流程，触发 closing 回调（默认隐藏到托盘）。"""
+        try:
+            hwnd = self._win_hwnd()
+            if hwnd:
+                ctypes.windll.user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE
+            elif self._app.window:
+                self._app.window.destroy()
+        except Exception as e:
+            _log("关闭窗口失败: %s" % e)
+
     def hide_reminder(self):
         """隐藏桌面提醒浮窗（提醒页内按钮调用）。"""
         try:
@@ -1255,51 +1325,214 @@ class App:
                 _log(f"自动备份循环异常：{e}")
             time.sleep(60)
 
-def titlebar_colorref():
-    """返回与侧边栏一致的标题栏颜色（COLORREF = 0x00BBGGRR）。"""
-    # CSS 中侧边栏 --nav-bg：浅色 #EBEBEB / 深色 #2A2A2A，跟随系统主题。
-    rgb = (0xEB, 0xEB, 0xEB)
-    try:
-        import winreg
-        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-        winreg.CloseKey(key)
-        if not val:
-            rgb = (0x2A, 0x2A, 0x2A)
-    except Exception:
-        pass
-    r, g, b = rgb
-    return (b << 16) | (g << 8) | r
-
-
-def paint_titlebar(window):
-    """把原生标题栏染成与侧边栏一致；非 Windows 或老系统静默跳过。"""
+# ---------------- 自绘标题栏辅助 ----------------
+# 主窗口改为 frameless，标题栏由网页绘制（固定 36px），避免 Windows 原生标题栏
+# 在最大化时高度变化、以及 hook 拉高客户区导致的系统边框色带问题。
+def prepare_frameless(window):
+    """关闭 Mica 材质，保证自绘标题栏与侧边栏颜色一致；非 Windows 静默跳过。"""
     if sys.platform != "win32":
         return
-    hwnd = None
-    # 优先用 .NET 句柄；跨线程读取失败时按标题查找兜底。
     try:
         hwnd = int(window.native.Handle.ToInt64())
     except Exception:
         try:
             hwnd = ctypes.windll.user32.FindWindowW(None, APP_NAME)
         except Exception:
-            pass
+            return
     if not hwnd:
         return
     try:
         dwm = ctypes.windll.dwmapi
         h = ctypes.c_void_p(hwnd)
-        # 先关 Mica 材质（DWMWA_SYSTEMBACKDROP_TYPE=38, 3=NONE），
-        # 否则系统会把标题栏颜色调和成偏蓝灰，与侧边栏不一致。
+        # DWMWA_SYSTEMBACKDROP_TYPE=38, 3=NONE：关闭 Mica，避免颜色被调和
         none = ctypes.c_uint32(3)
         dwm.DwmSetWindowAttribute(h, 38, ctypes.byref(none), ctypes.sizeof(none))
-        value = ctypes.c_uint32(titlebar_colorref())
-        # DWMWA_CAPTION_COLOR = 35（Windows 11 21H2+）
-        dwm.DwmSetWindowAttribute(h, 35, ctypes.byref(value), ctypes.sizeof(value))
     except Exception as e:
-        _log(f"标题栏染色失败：{e}")
+        _log(f"关闭 Mica 失败：{e}")
+
+
+def _window_hwnd(window):
+    """取主窗口 HWND（优先 pywebview 的 native.Handle，退回按标题查找）。"""
+    try:
+        return int(window.native.Handle.ToInt64())
+    except Exception:
+        return _hwnd_by_title()
+
+
+def _hwnd_by_title():
+    """后台线程专用：纯 Win32 按标题找主窗口，避免跨线程访问 WinForms 控件。"""
+    try:
+        u = ctypes.windll.user32
+        u.FindWindowW.restype = ctypes.c_void_p
+        u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        return u.FindWindowW(None, APP_NAME) or 0
+    except Exception:
+        return 0
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.wintypes.DWORD),
+                ("rcMonitor", ctypes.wintypes.RECT),
+                ("rcWork", ctypes.wintypes.RECT),
+                ("dwFlags", ctypes.wintypes.DWORD)]
+
+
+def _monitor_rects(hwnd):
+    """纯 Win32 取窗口所在显示器的 (屏幕矩形, 工作区矩形)，各为 (x, y, w, h)。
+
+    任务栏停在上/下/左/右任意一边时，系统已在 rcWork 里扣掉它，所以工作区天然
+    跟着任务栏位置走，不需要假定任务栏在哪一边；多显示器也各算各的。
+    """
+    u = ctypes.windll.user32
+    u.MonitorFromWindow.restype = ctypes.c_void_p
+    u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    mon = u.MonitorFromWindow(ctypes.c_void_p(hwnd), 2)  # MONITOR_DEFAULTTONEAREST
+    if not mon:
+        return None
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(mi)
+    u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    if not u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+        return None
+    def box(r):
+        return (int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
+    return (box(mi.rcMonitor), box(mi.rcWork))
+
+
+def _monitor_work_area(hwnd):
+    """只取工作区 (x, y, w, h)。"""
+    rects = _monitor_rects(hwnd)
+    return rects[1] if rects else None
+
+
+def _win_rect(hwnd):
+    r = ctypes.wintypes.RECT()
+    ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(r))
+    return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+
+
+def apply_maximized_bounds(window):
+    """把“最大化”范围限制在当前显示器的工作区（WorkingArea）。
+
+    无边框窗口用 SW_MAXIMIZE 时默认铺满整块屏幕，会盖住任务栏；而任务栏可能贴在
+    上/下/左/右任意一边，甚至多显示器各自不同。用 WinForms 的 Screen.WorkingArea
+    取当前窗口所在显示器去掉任务栏后的矩形，写进 Form.MaximizedBounds，
+    系统在最大化时就会自动避让任务栏。返回工作区矩形，便于调用方比对。
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import System.Drawing as Drawing
+        native = window.native
+        rects = _monitor_rects(_window_hwnd(window))
+        if not rects:
+            return None
+        mon, work = rects
+        # WinForms 把 MaximizedBounds 直接当作 MINMAXINFO.ptMaxPosition，
+        # 而系统要求该坐标相对“显示器左上角”，所以这里要减掉屏幕原点
+        native.MaximizedBounds = Drawing.Rectangle(
+            work[0] - mon[0], work[1] - mon[1], work[2], work[3])
+        return work
+    except Exception as e:
+        _log(f"设置最大化边界失败：{e}")
+        return None
+
+
+def fit_maximized_hwnd(hwnd):
+    """把已最大化的窗口摆到当前显示器工作区里，返回是否已对齐（纯 Win32，可后台调用）。
+
+    任务栏换边、改分辨率、换显示器后，Windows 不会重新询问 WinForms 缓存下来的
+    MaximizedBounds，已最大化的窗口会停在旧矩形上（盖住任务栏或底部留白）。
+    这里先把窗口直接摆正（无闪烁）；摆不动时兜底做一次还原 + 重新最大化。
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    u = ctypes.windll.user32
+    h = ctypes.c_void_p(hwnd)
+    u.IsZoomed.restype = ctypes.c_int
+    u.IsZoomed.argtypes = [ctypes.c_void_p]
+    try:
+        rect = _monitor_work_area(hwnd)
+        if not rect or not u.IsZoomed(h):
+            return False
+        if _win_rect(hwnd) == rect:
+            return True
+        u.SetWindowPos(h, None, rect[0], rect[1], rect[2], rect[3],
+                       0x0004 | 0x0010)  # SWP_NOZORDER | SWP_NOACTIVATE
+        time.sleep(0.15)
+        if _win_rect(hwnd) != rect:
+            u.ShowWindow(h, 9)  # SW_RESTORE
+            u.ShowWindow(h, 3)  # SW_MAXIMIZE
+        ok = _win_rect(hwnd) == rect
+        _log("最大化窗口跟到工作区 %d,%d %dx%d：%s" % (rect + ("已对齐" if ok else "仍不匹配",)))
+        return ok
+    except Exception as e:
+        _log(f"跟随工作区失败：{e}")
+        return False
+
+
+def fit_maximized_window(window):
+    """UI 线程版：先刷新 MaximizedBounds（供后续最大化用），再把当前窗口摆正。"""
+    try:
+        if not apply_maximized_bounds(window):
+            return
+        fit_maximized_hwnd(_window_hwnd(window))
+    except Exception as e:
+        _log(f"跟随工作区失败：{e}")
+
+
+_WORK_AREA_WATCHING = False
+
+
+def start_work_area_watcher(window, interval=0.25):
+    """后台盯着工作区：任务栏换边、改分辨率、换显示器后让最大化窗口跟上。
+
+    只做 Win32 调用（不碰 WinForms 控件），因此可以安全地在后台线程跑。
+    除了工作区变化，也会顺手纠正“系统用旧边界最大化”的情况（例如 Win+↑）。
+    """
+    global _WORK_AREA_WATCHING
+    if sys.platform != "win32" or _WORK_AREA_WATCHING:
+        return
+    _WORK_AREA_WATCHING = True
+
+    def worker():
+        u = ctypes.windll.user32
+        u.IsWindowVisible.restype = ctypes.c_int
+        u.IsIconic.restype = ctypes.c_int
+        last_area = None
+        failed_area = None  # 已经试过但没摆正的目标，避免每秒重复折腾
+        while True:
+            time.sleep(interval)
+            try:
+                hwnd = _hwnd_by_title()
+                if not hwnd:
+                    continue
+                # 隐藏到托盘 / 最小化时不处理，回来时由 shown、win_toggle_max 重算
+                if not u.IsWindowVisible(ctypes.c_void_p(hwnd)):
+                    continue
+                if u.IsIconic(ctypes.c_void_p(hwnd)):
+                    continue
+                area = _monitor_work_area(hwnd)
+                if not area:
+                    continue
+                if area != last_area:
+                    if last_area is not None:
+                        _log("工作区变化：%s -> %s" % (last_area, area))
+                    last_area = area
+                    failed_area = None
+                if failed_area == area:
+                    continue
+                if not u.IsZoomed(ctypes.c_void_p(hwnd)):
+                    continue  # 非最大化状态，下次最大化时按新工作区算
+                if _win_rect(hwnd) == area:
+                    continue
+                if not fit_maximized_hwnd(hwnd):
+                    failed_area = area
+                    _log("窗口未跟到工作区 %s，稍后随下次最大化重算" % (area,))
+            except Exception as e:
+                _log(f"工作区监听异常：{e}")
+
+    threading.Thread(target=worker, name="work-area-watch", daemon=True).start()
 
 
 def main():
@@ -1315,9 +1548,16 @@ def main():
     app.window = webview.create_window(
         APP_NAME, html, js_api=api,
         width=1200, height=760, min_size=(900, 600),
-        background_color="#F3F3F3", text_select=False)
-    # 窗口显示后把原生标题栏染成与左侧导航栏一致的颜色。
-    app.window.events.shown += paint_titlebar
+        background_color="#F3F3F3", text_select=False,
+        frameless=True, easy_drag=False)
+    # 自绘标题栏：窗口显示后关闭 Mica，保证标题栏与侧边栏颜色一致。
+    app.window.events.shown += prepare_frameless
+    # 无边框窗口最大化默认铺满整屏会盖住任务栏，这里限制到显示器工作区
+    app.window.events.shown += apply_maximized_bounds
+    # 任务栏换边 / 改分辨率 / 换显示器后，让已最大化的窗口跟着走到新工作区
+    app.window.events.shown += start_work_area_watcher
+    # 拖到另一块显示器 / 系统用旧边界最大化的情况，都由后台的工作区监听在 1 秒内纠正，
+    # 这里不再挂 moved 回调（它每次移动都会触发，且回调参数是 (x, y) 而非窗口对象）
     # 点 X 时按设置决定：默认隐藏到托盘，或真正退出。
     # pywebview 约定：closing 回调返回 False 才取消关闭（True 表示继续关闭）。
     def on_closing():

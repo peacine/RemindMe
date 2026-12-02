@@ -7,7 +7,7 @@ let state = {
   calTarget: null, calView: 'day', calYear: 0, calMonth: 0, calSelected: null,
   archiveFilter: null, archiveFilterLoaded: false, archiveYears: [],
   // 归档树：按年展开、每年按周/月分组、勾选批量操作
-  at: { items: null, openYears: {}, groupBy: {}, openGroups: {}, selected: {}, yearGroups: {}, loaded: false },
+  at: { items: null, openYears: {}, groupMode: 'week', openGroups: {}, selected: {}, yearGroups: {}, loaded: false },
   archiveNoteId: null, snoozeMinutes: 5,
   winSelects: {}, openWinSelect: null
 };
@@ -42,8 +42,20 @@ window.openLink = (ev, el) => {
   if (window.pywebview && pywebview.api) pywebview.api.open_url(el.dataset.url);
 };
 
-// 右上角提示框已按需求关闭：保留函数签名以便各调用点无需改动，静默不显示。
-function toast(title, msg) { /* no-op */ }
+// 右上角轻提示：此前按需求关闭了全局提示；现恢复“需要用户注意”的警告/错误提示
+// （如未勾选记录就点导出/删除），成功类提示（已保存/已完成等）保持静默。
+let toastTimer = null;
+function toast(title, msg, important) {
+  if (!important) return;
+  let el = document.querySelector('.toast');
+  if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
+  el.innerHTML = '<div class="tt"></div>' + (msg ? '<div class="tm"></div>' : '');
+  el.querySelector('.tt').textContent = title;
+  const tm = el.querySelector('.tm'); if (tm) tm.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
 
 // ---------- 导航 ----------
 document.querySelectorAll('.nav-item').forEach(el => {
@@ -206,14 +218,37 @@ async function renderArchiveTree(seq) {
   const sel = at.selected;
   const selCount = Object.keys(sel).filter(k => sel[k]).length;
 
+  const curMode = at.groupMode || 'week';
+  // 归档导出：单个按钮弹出格式选择，复用统一的 Win11 风格下拉；
+  // transient 让格式选择不记忆上次选项，每次打开菜单默认不选中
+  state.winSelects['atExportFmt'] = {
+    value: '', keepLabel: true, transient: true, onChange: 'atExport',
+    options: [
+      { value: 'xlsx', label: 'Excel 文件 (.xlsx)' },
+      { value: 'txt',  label: '文本 (.txt)' }
+    ]
+  };
   let html = `<div class="atbar">
     <span class="at-count">已选 <b id="atSelCount">${selCount}</b> 项</span>
-    <button class="btn small" onclick="atSelectAll()">全选所有</button>
-    <button class="btn small" onclick="atClearSelect()">清空选择</button>
+    <div class="at-tools">
+      <button class="at-icon-btn" data-tip="全选所有" aria-label="全选所有" onclick="atSelectAll()">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.9h4.6M2.8 9h4.6M2.8 13.1h4.6"/><path d="M9.5 9.2l2.3 2.3 3.9-4.9"/></svg><span class="lbl">全选</span>
+      </button>
+      <button class="at-icon-btn" data-tip="清空选择" aria-label="清空选择" onclick="atClearSelect()">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l8 8M13 5l-8 8"/></svg><span class="lbl">清空</span>
+      </button>
+      <button class="at-icon-btn danger" data-tip="删除选中" aria-label="删除选中" onclick="atDeleteSelected()">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.1h12"/><path d="M7.1 5.1V3.5c0-.4.3-.7.7-.7h2.4c.4 0 .7.3.7.7v1.6"/><path d="M4.7 5.1l.66 9.3c.04.5.46.9.96.9h5.36c.5 0 .92-.4.96-.9l.66-9.3"/><path d="M7.6 7.9v4.4M10.4 7.9v4.4"/></svg><span class="lbl">删除</span>
+      </button>
+      <button class="at-icon-btn" data-tip="导出选中" aria-label="导出选中" onclick="atExportClick(event)">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11.9V3.1"/><path d="M5.7 6.4L9 3.1l3.3 3.3"/><path d="M3.2 12.4v1.9c0 .6.4 1 1 1h9.6c.6 0 1-.4 1-1v-1.9"/></svg><span class="lbl">导出</span>
+      </button>
+    </div>
     <div class="spacer"></div>
-    <button class="btn small" onclick="atExport('xlsx')">导出 Excel</button>
-    <button class="btn small" onclick="atExport('txt')">导出 TXT</button>
-    <button class="btn small danger" onclick="atDeleteSelected()">删除选中</button>
+    <div class="at-mode">
+      <button class="${curMode==='week'?'active':''}" onclick="atSetGroupBy('week')">周</button>
+      <button class="${curMode==='month'?'active':''}" onclick="atSetGroupBy('month')">月</button>
+    </div>
   </div>`;
 
   if (!all.length) {
@@ -232,7 +267,7 @@ async function renderArchiveTree(seq) {
     const yearItems = items.filter(t => t.cy === year);
     if (!yearItems.length) continue;
     const yOpen = searching ? true : at.openYears[year];
-    const mode = at.groupBy[year] || 'week';
+    const mode = curMode;
     const gid = (key) => `${year}-${mode}-${key}`;
     const groups = atBuildGroups(yearItems, year, mode, gid);
     at.yearGroups[year] = yearItems.map(t => t.id);
@@ -249,11 +284,7 @@ async function renderArchiveTree(seq) {
         <b>${year} 年</b><span class="at-num">${yearItems.length} 条</span>
       </div>`;
     if (yOpen) {
-      html += `<div class="at-year-body">
-        <div class="at-mode">
-          <button class="${mode==='week'?'active':''}" onclick="atSetGroupBy(${year},'week')">按周</button>
-          <button class="${mode==='month'?'active':''}" onclick="atSetGroupBy(${year},'month')">按月</button>
-        </div>`;
+      html += `<div class="at-year-body">`;
       for (const g of groups) {
         // 分组已按时间倒序，首个分组即最新周/月，默认展开
         if (at.openGroups[g.id] === undefined) at.openGroups[g.id] = (g === groups[0]);
@@ -328,7 +359,7 @@ function atMonthRange(year, month) {
 }
 function atItemRow(t) {
   const picked = !!state.at.selected[t.id];
-  return `<div class="at-item ${picked?'picked':''}" data-id="${t.id}" title="单击复选框选择，双击查看详情"
+  return `<div class="at-item ${picked?'picked':''}" data-id="${t.id}" title="单击左侧复选框选择，双击查看详情"
       ondblclick="atRowDblClick(event,${t.id})">
     <input type="checkbox" class="at-icheck" ${picked?'checked':''}
       onclick="event.stopPropagation()" ondblclick="event.stopPropagation()"
@@ -355,8 +386,8 @@ window.atToggleYear = (year) => {
   state.at.openYears[year] = !state.at.openYears[year];
   render();
 };
-window.atSetGroupBy = (year, mode) => {
-  state.at.groupBy[year] = mode;
+window.atSetGroupBy = (mode) => {
+  state.at.groupMode = mode;
   state.at.openGroups = {};
   render();
 };
@@ -414,13 +445,18 @@ window.selectedIds = () => Object.keys(state.at.selected).map(Number).filter(id 
 window.atExport = async (fmt) => {
   fmt = fmt || 'xlsx';
   const ids = selectedIds();
-  if (!ids.length) { toast('导出失败', '请先勾选要导出的归档记录'); return; }
+  if (!ids.length) { toast('导出失败', '请先勾选要导出的归档记录', true); return; }
   const r = await pywebview.api.export_ids(fmt, ids);
-  toast(r.ok ? '导出完成' : '导出失败', r.msg);
+  toast(r.ok ? '导出完成' : '导出失败', r.msg, !r.ok);
+};
+// 未勾选任何归档记录时点击“导出选中”直接提示，不弹格式菜单
+window.atExportClick = (ev) => {
+  if (!selectedIds().length) { toast('导出失败', '请先勾选要导出的归档记录', true); return; }
+  toggleWinSelect(ev, 'atExportFmt');
 };
 window.atDeleteSelected = async () => {
   const ids = selectedIds();
-  if (!ids.length) { toast('删除失败', '请先勾选要删除的归档记录'); return; }
+  if (!ids.length) { toast('删除失败', '请先勾选要删除的归档记录', true); return; }
   askConfirm('确认批量删除', `确定要彻底删除选中的 ${ids.length} 条归档记录吗？此操作不可撤销。`, async () => {
     const n = await pywebview.api.delete_many(ids);
     state.at.selected = {};
@@ -431,30 +467,31 @@ window.atDeleteSelected = async () => {
 };
 
 const REPEAT_LABEL = { daily:'每天', weekly:'每周', monthly:'每月' };
+// 状态色按一件事的推进顺序走：蓝（开始时间未到）→ 绿（进行中）→ 橙（今天到期）→ 红（已过期）。
+// 判定顺序：已过期 → 点过「开始中」→ 开始时间未到 → 今天到期 → 已开始 → 未开始。
+// 点过「开始中」优先于「今天到期」：提醒常常在开始前 5 分钟弹出，用户点了开始中就要看到绿色；
+// 「今天到期」的橙色留给「结束时间就是今天、但还没开始做」的事项，起催办作用。
 function dueState(t) {
   if (!t.due_at) return { cls:'', tag:'' };
   const due = new Date(t.due_at.replace(/-/g,'/'));
   if (isNaN(due.getTime())) return { cls:'', tag:'' };
   const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate()+1).getTime();
   if (due.getTime() < now) return { cls:'overdue', tag:'已逾期' };
-  // 未到开始时间：整条边框显示绿色（含今天晚些时候开始的）
-  if (t.start_at) {
-    const start = new Date(t.start_at.replace(/-/g,'/'));
-    if (!isNaN(start.getTime()) && start.getTime() > now) {
-      return { cls:'upcoming', tag: due.getTime() < tomorrow ? '今天到期' : '' };
-    }
-  }
+  if (t.in_progress) return { cls:'in-progress', tag:'' };
+  const start = t.start_at ? new Date(t.start_at.replace(/-/g,'/')) : null;
+  const hasStart = !!(start && !isNaN(start.getTime()));
+  if (hasStart && start.getTime() > now.getTime()) return { cls:'not-started', tag:'' };
   if (due.getTime() < tomorrow) return { cls:'due-today', tag:'今天到期' };
-  // 已开始但尚未结束（横跨今天之后）：进行中/跨天事项，蓝色
-  if (t.start_at) {
-    const start = new Date(t.start_at.replace(/-/g,'/'));
-    if (!isNaN(start.getTime()) && start.getTime() <= now) {
-      return { cls:'ongoing', tag:'' };
-    }
-  }
-  return { cls:'', tag:'' };
+  if (hasStart) return { cls:'in-progress', tag:'' };
+  return { cls:'not-started', tag:'' };
+}
+// 详情里的状态文案与卡片边框色保持同一套判定，避免「边框绿色、状态写待办」这种自相矛盾
+const STATE_LABEL = { overdue:'已逾期', 'due-today':'今天到期', 'in-progress':'进行中', 'not-started':'未开始' };
+function stateHtml(t) {
+  const cls = dueState(t).cls;
+  if (!cls) return '待办';
+  return `<span class="due-tag ${cls}">${STATE_LABEL[cls] || '待办'}</span>`;
 }
 function cardTodo(t) {
   const due = t.due_at ? formatDue(t.due_at) : '无到期时间';
@@ -984,7 +1021,7 @@ async function showTodoDetail(id) {
   $('detailTitle').textContent = '待办详情';
   $('detailBody').innerHTML = `
     <div style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">${esc(t.title)}</div>
-    <div><b>状态：</b>${t.in_progress ? '进行中' : '待办'}</div>
+    <div><b>状态：</b>${stateHtml(t)}</div>
     <div><b>时间：</b>${esc(detailWhen(t))}</div>
     ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
     ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
@@ -1161,6 +1198,7 @@ function winSelectHtml(id, def) {
 }
 
 function closeWinSelect() {
+  document.body.classList.remove('menu-open');
   if (!state.openWinSelect) return; // 全局 click/scroll/resize 高频触发时避免无意义 DOM 写入
   const menu = $('winSelMenu');
   if (menu) { menu.hidden = true; menu.innerHTML = ''; }
@@ -1188,6 +1226,7 @@ window.toggleWinSelect = (ev, id) => {
 
   const r = btn.getBoundingClientRect();
   menu.hidden = false;
+  document.body.classList.add('menu-open'); // 菜单展开时隐藏图标按钮的悬停提示，避免两层浮层重叠
   menu.style.width = '';
   const width = Math.max(menu.offsetWidth, r.width);
   menu.style.width = width + 'px';
@@ -1208,9 +1247,11 @@ window.toggleWinSelect = (ev, id) => {
   menu.querySelectorAll('.win-sel-option').forEach(opt => {
     const pick = () => {
       const value = opt.dataset.value;
-      def.value = value;
-      const labelNode = btn.querySelector('.win-sel-label');
-      if (labelNode) labelNode.textContent = opt.dataset.label;
+      if (!def.transient) def.value = value;
+      if (!def.keepLabel) {
+        const labelNode = btn.querySelector('.win-sel-label');
+        if (labelNode) labelNode.textContent = opt.dataset.label;
+      }
       closeWinSelect();
       if (def.onChange) window[def.onChange](value);
     };
@@ -1371,7 +1412,45 @@ window.chooseBackupDir = async () => {
   renderSettings();
 };
 
+// ---------- 自绘标题栏 ----------
+// 只允许标题栏 / 侧边栏空白区拖动窗口。
+// pywebview 的 easy_drag 会在 window 上监听 mousedown；这里在捕获阶段提前截断
+// 非拖动区的 mousedown，避免详情弹窗里拖选文字时把整个窗口拖走。
+document.addEventListener('mousedown', e => {
+  const inDragRegion = !!e.target.closest('.pywebview-drag-region');
+  const noDrag = !!e.target.closest('.tb-actions, .nav-item, button, input, a, .win-sel-menu, .cal-pop');
+  // 冒泡到 document 时截断，pywebview 挂在 window 上的拖动监听就收不到；
+  // 目标元素自己的 mousedown/click/dblclick 已经先执行，不受影响。
+  if (!inDragRegion || noDrag) e.stopPropagation();
+});
+const MAX_ICON = '<rect x="1.5" y="1.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1"/>';
+const RESTORE_ICON = '<rect x="2.5" y="0.8" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1"/>' +
+  '<path d="M1.5 3.5v7h7" fill="none" stroke="currentColor" stroke-width="1"/>';
+
+function tbSyncMaxIcon(max) {
+  const icon = $('tbMaxIcon');
+  if (icon) icon.innerHTML = max ? RESTORE_ICON : MAX_ICON;
+  const btn = $('tbMax');
+  if (btn) btn.title = max ? '还原' : '最大化';
+}
+
+window.tbToggleMax = async () => {
+  const max = await pywebview.api.win_toggle_max();
+  tbSyncMaxIcon(!!max);
+};
+
+window.tbDoubleClick = (e) => {
+  // 双击标题栏空白处切换最大化；按钮区域内不处理
+  if (e.target.closest && e.target.closest('.tb-actions')) return;
+  window.tbToggleMax();
+};
+
 // ---------- 初始化 ----------
-window.addEventListener('pywebviewready', render);
+window.addEventListener('pywebviewready', () => {
+  render();
+  if (window.pywebview && pywebview.api && pywebview.api.win_is_max) {
+    pywebview.api.win_is_max().then(max => tbSyncMaxIcon(!!max)).catch(() => {});
+  }
+});
 render();
 moveScopeThumb(state.scope, false); // 首屏高亮块对准「今天」，无动画
