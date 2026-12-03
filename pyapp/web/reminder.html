@@ -5,35 +5,34 @@
 <title>待办提醒</title>
 <style>
   * { box-sizing:border-box; margin:0; padding:0; }
-  html,body { height:100%; overflow:hidden; font-family:"Segoe UI","Microsoft YaHei",sans-serif; background:#fff; }
+  /* 窗口高度由内容决定（JS 量完调 resize_reminder），这里不再写死 100%，
+     否则备注一长，底部的按钮就会被窗口底边裁掉 */
+  html,body { overflow:hidden; font-family:"Segoe UI","Microsoft YaHei",sans-serif; background:#fff; }
   #card {
-    height:100%; border:1px solid #dfe3e8; border-top:3px solid #378ADD;
+    border:1px solid #dfe3e8; border-top:3px solid #378ADD;
     border-radius:8px; padding:16px 18px; display:flex; flex-direction:column;
     box-shadow:0 8px 30px rgba(0,0,0,.18); animation:in .25s cubic-bezier(.2,.9,.3,1.15) both;
   }
+  /* 正文区：内容过长时在这里滚动，按钮始终留在窗口底部 */
+  #bodyBox { overflow:hidden; }
+  #bodyBox.scroll { overflow-y:auto; padding-right:2px; }
   @keyframes in { from{opacity:0; transform:translateX(24px) scale(.97)} to{opacity:1; transform:none} }
   .hd { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
   .hd .tag { font-size:12px; font-weight:600; color:#378ADD; }
   .x { border:none; background:transparent; color:#9aa0a8; font-size:20px; line-height:1;
        cursor:pointer; width:24px; height:24px; border-radius:5px; }
   .x:hover { background:#f0f2f5; color:#333; }
-  .title { font-size:18px; font-weight:600; color:#1f2329; word-break:break-word; margin-bottom:8px; }
-  .meta { font-size:12.5px; color:#5f6672; line-height:1.6; }
+  .title { font-size:18px; font-weight:600; color:#1f2329; margin-bottom:8px;
+           word-break:break-word; overflow-wrap:anywhere; }
+  .meta { font-size:12.5px; color:#5f6672; line-height:1.6;
+          word-break:break-word; overflow-wrap:anywhere; }
   .prog { font-size:12px; color:#1D9E75; font-weight:600; margin-top:6px; }
   .snooze { font-size:12px; color:#9aa0a8; margin-top:4px; }
-  .notes { font-size:12.5px; color:#5f6672; margin-top:8px; word-break:break-word; }
+  /* 备注里的长 URL 必须能在窄窗内折行，否则会把 400px 的浮窗撑破、右侧按钮被裁 */
+  .notes { font-size:12.5px; color:#5f6672; margin-top:8px; line-height:1.6;
+           word-break:break-word; overflow-wrap:anywhere; }
   .text-link { color:#378ADD; text-decoration:underline; cursor:pointer; }
-  .spacer { flex:1; }
-  .row { display:flex; align-items:center; gap:6px; margin-top:14px; }
-  .row .pick-label { font-size:12px; color:#9aa0a8; flex:none; }
-  /* 推迟时长直接在窗内选，避免原生 select 下拉被无边框置顶窗裁切 */
-  .sm {
-    flex:1; padding:6px 0; border:1px solid #dfe3e8; border-radius:5px;
-    background:#fff; color:#5f6672; font-size:12px; font-family:inherit; cursor:pointer;
-  }
-  .sm:hover { background:#f5f7fa; }
-  .sm.sel { background:#378ADD; border-color:#378ADD; color:#fff; font-weight:600; }
-  .btns { display:flex; gap:8px; margin-top:10px; }
+  .btns { display:flex; gap:8px; margin-top:12px; }
   button.b { flex:1; padding:9px 0; border:1px solid #dfe3e8; border-radius:5px;
              background:#fff; color:#333; font-size:13px; font-family:inherit; cursor:pointer; }
   button.b:hover { background:#f5f7fa; }
@@ -48,23 +47,16 @@
 <body>
 <div id="card">
   <div class="hd">
-    <span class="tag">⏰ 待办提醒</span>
-    <button class="x" id="close" title="关闭（5 分钟后再次提醒）">×</button>
+    <span class="tag" id="tag">⏰ 待办提醒</span>
+    <button class="x" id="close" title="关闭（1 小时后再提醒）">×</button>
   </div>
   <div class="title" id="title"></div>
   <div class="meta" id="meta"></div>
-  <div id="extra"></div>
-  <div class="spacer"></div>
-  <div class="row" id="snoozeRow">
-    <span class="pick-label">推迟</span>
-    <button type="button" class="sm" data-min="1">1 分钟</button>
-    <button type="button" class="sm sel" data-min="5">5 分钟</button>
-    <button type="button" class="sm" data-min="10">10 分钟</button>
-    <button type="button" class="sm" data-min="30">30 分钟</button>
-  </div>
+  <!-- 只有备注区滚动：标题和时间始终可见 -->
+  <div id="bodyBox"><div id="extra"></div></div>
+  <!-- 不再提供「推迟几分钟」：关掉就等于 1 小时后再提醒，只用这两个动作处理 -->
   <div class="btns">
     <button class="b" id="progress">进行中</button>
-    <button class="b" id="snooze">推迟</button>
     <button class="b primary" id="done">已完成</button>
   </div>
   <div class="done-box" id="doneBox">
@@ -78,28 +70,81 @@
 <script>
 let data = null;
 let hideTimer = null;
-let snoozeMinutes = 5;
+const CLOSE_MINUTES = 60;        // 关闭 / Esc / 5 秒自动消失：一律 1 小时后再提醒
 const $ = id => document.getElementById(id);
-// 选中的推迟时长立即固定下来，避免浮窗关闭后再误操作同一次提醒
-document.querySelectorAll('#snoozeRow .sm').forEach(function (btn) {
-  btn.addEventListener('click', function () {
-    snoozeMinutes = +btn.dataset.min;
-    document.querySelectorAll('#snoozeRow .sm').forEach(function (b) {
-      b.classList.toggle('sel', b === btn);
-    });
-  });
-});
 function hide() {
   clearTimeout(hideTimer);
   data = null; // 防止同一次提醒被重复推迟 / 重复完成
   if (window.pywebview && pywebview.api) {
     $('doneBox').style.display = 'none';
-    pywebview.api.resize_reminder(300);
     pywebview.api.hide_reminder();
   }
 }
 
+// 「关掉但没处理」统一走这里：关闭浮窗 + 1 小时后再提醒。
+// 右上角 ×、Esc、5 秒自动消失都算这一类；催办(nag)由后端特判成「明天 09:00 再来」。
+async function closeWithDefer() {
+  const rid = data && data.rid;
+  hide(); // 先清状态，避免连点重复推迟
+  if (!rid) return;
+  try { await pywebview.api.snooze(rid, CLOSE_MINUTES); } catch (e) {}
+}
+
+// 按内容自动量高：卡片高度随标题/备注长短变化，窗口跟着变，底部按钮永远不被裁掉。
+// 内容超过屏幕可用高度时，只在正文区内部滚动，按钮仍固定可见。
+let lastSentH = 0, sizing = false;
+function autosize() {
+  if (sizing) return;
+  sizing = true;
+  try {
+    const card = $('card'), box = $('bodyBox');
+    // 用 offsetHeight/scrollHeight 而不是 getBoundingClientRect：入场动画带 scale，rect 会量到缩放后的高度
+    const boxH = box.clientHeight;
+    const chrome = card.offsetHeight - boxH;     // 卡片里除正文区以外的固定高度（内边距 + 标题栏 + 按钮）
+    const content = box.scrollHeight;            // 正文内容的真实高度：不受 max-height 钳制影响，可反复求值
+    const natural = chrome + content;
+    const max = Math.round(Math.min((window.screen && screen.availHeight) || 900, 1040) * 0.82);
+    let h;
+    if (natural > max) {
+      // 超屏：只让正文区滚动，按钮固定在底部（目标值只依赖内容与上限，反复计算不会越缩越小）
+      box.style.maxHeight = Math.max(60, max - chrome) + 'px';
+      box.classList.add('scroll');
+      h = max;
+    } else {
+      box.style.maxHeight = 'none';
+      box.classList.remove('scroll');
+      h = natural;
+    }
+    h = Math.max(150, h);
+    if (h !== lastSentH) {
+      lastSentH = h;
+      if (window.pywebview && pywebview.api) pywebview.api.resize_reminder(h);
+    }
+  } finally {
+    sizing = false;
+  }
+}
+
+// 字体加载完、滚动条出现导致折行变化等都会让内容高度晚一步变化；
+// 用 ResizeObserver 跟随，保证窗口高度始终贴着内容（内容变矮也会缩回去）
+if (window.ResizeObserver) {
+  new ResizeObserver(function () { autosize(); }).observe($('card'));
+}
+if (document.fonts && document.fonts.ready) {
+  document.fonts.ready.then(function () { autosize(); }).catch(function () {});
+}
+
 function fmt(s) { return s ? String(s).replace(/-/g, '/') : ''; }
+
+// 起止时间压缩显示：同一天只写一次日期，并去掉秒，避免在窄窗里换行
+function rangeText(start, due) {
+  if (!start) return fmt(due);
+  const a = fmt(start), b = fmt(due);
+  if (!b) return a;
+  const [ad, at] = a.split(' '), [bd, bt] = b.split(' ');
+  return ad === bd ? ad + ' ' + (at || '').slice(0, 5) + ' → ' + (bt || '').slice(0, 5)
+                   : a.slice(0, 16) + ' → ' + b.slice(0, 16);
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({
@@ -128,34 +173,41 @@ function openLink(ev, el) {
 window.showReminder = function (p) {
   data = p;
   clearTimeout(hideTimer);
-  if (window.pywebview && pywebview.api) pywebview.api.resize_reminder(300);
+  // 每日催办：开始日期早已过去但一直没点「开始中」，只给「进行中 / 已完成」，
+  // 关掉等于「今天不再提醒」，由后端推到明天 09:00
+  const isNag = p.rkind === 'nag';
+  const duePassed = p.due_at && new Date(fmt(p.due_at)) < new Date();
+  const tip = isNag ? (duePassed ? '已逾期，还没开始' : '开始时间已过，还没开始')
+    : (p.rkind === 'start' ? '开始时间到了' : (p.rkind === 'due' ? '结束时间到了' : '待办提醒'));
+  $('tag').textContent = isNag ? '⏰ 待办催办'
+    : (p.rkind === 'start' ? '⏰ 开始提醒' : (p.rkind === 'due' ? '⏰ 结束提醒' : '⏰ 待办提醒'));
   $('title').textContent = p.title || '';
-  const when = p.start_at ? fmt(p.start_at) + ' → ' + fmt(p.due_at) : fmt(p.due_at);
-  const tip = p.rkind === 'start' ? '开始时间到了' : (p.rkind === 'due' ? '结束时间到了' : '待办提醒');
-  $('meta').textContent = tip + ' · 时间：' + when;
+  $('meta').textContent = tip + ' · ' + rangeText(p.start_at, p.due_at);
+  $('close').title = isNag ? '关闭（明天再提醒）' : '关闭（1 小时后再提醒）';
   let extra = '';
   if (p.in_progress) extra += '<div class="prog">● 进行中</div>';
-  if (p.snooze_count) extra += '<div class="snooze">已推迟 ' + p.snooze_count + ' 次</div>';
+  if (p.snooze_count && !isNag) extra += '<div class="snooze">已推迟 ' + p.snooze_count + ' 次</div>';
   if (p.notes) extra += '<div class="notes">' + linkify(p.notes) + '</div>';
   $('extra').innerHTML = extra;
+  $('bodyBox').scrollTop = 0;   // 备注很长时从第一行开始看，不要停在底部
   $('progress').classList.toggle('hidden', !!p.in_progress);
   $('doneBox').style.display = 'none';
+  autosize();
   if (window.pywebview && pywebview.api) {
     pywebview.api.get_setting('remind_stay').then(function (stay) {
+      // 5 秒内没点任何按钮就自动消失：当作「关闭」，同样 1 小时后再提醒，
+      // 不能就这么把这条提醒消耗掉（以前是直接 hide，等于永远不再提醒了）
       if (stay === 'flash') hideTimer = setTimeout(function () {
-        if (window.pywebview && pywebview.api) pywebview.api.hide_reminder();
+        if ($('doneBox').style.display === 'block') return; // 正在填完成情况，别抢
+        closeWithDefer();
       }, 5000);
     }).catch(function () {});
   }
 };
 
-// 手动点右上角关闭：默认 5 分钟后再次提醒（推迟 5 分钟）
-$('close').addEventListener('click', async function () {
-  const rid = data && data.rid;
-  hide(); // 关闭即推迟 5 分钟；先清状态，避免连点重复推迟
-  if (rid) {
-    try { await pywebview.api.snooze(rid, 5); } catch (e) {}
-  }
+// 手动点右上角关闭：默认 1 小时后再提醒
+$('close').addEventListener('click', function () {
+  closeWithDefer();
 });
 $('progress').addEventListener('click', async function () {
   if (!data) return;
@@ -164,20 +216,13 @@ $('progress').addEventListener('click', async function () {
   // 由后端统一处理：关掉开始提醒，保留到期提醒到结束时间再弹。
   await pywebview.api.set_in_progress(tid, true, rid);
 });
-$('snooze').addEventListener('click', async function () {
-  if (!data) return;
-  const rid = data.rid;
-  const minutes = snoozeMinutes;
-  hide(); // 先清掉当前提醒，避免连点导致重复推迟
-  await pywebview.api.snooze(rid, minutes);
-});
 $('done').addEventListener('click', function () {
   $('doneBox').style.display = 'block';
-  if (window.pywebview && pywebview.api) pywebview.api.resize_reminder(430);
+  autosize();
 });
 $('doneCancel').addEventListener('click', function () {
   $('doneBox').style.display = 'none';
-  if (window.pywebview && pywebview.api) pywebview.api.resize_reminder(300);
+  autosize();
 });
 $('doneOk').addEventListener('click', async function () {
   if (!data) return;
@@ -190,7 +235,7 @@ $('doneOk').addEventListener('click', async function () {
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape') {
     if ($('doneBox').style.display === 'block') $('doneBox').style.display = 'none';
-    else $('close').click(); // Esc 等同点右上角关闭：5 分钟后再次提醒
+    else $('close').click(); // Esc 等同点右上角关闭：1 小时后再提醒
   }
 });
 </script>

@@ -19,6 +19,8 @@
   --chip: #F0F0F0;
   --shadow: none;
   --radius: 10px;
+  /* 滚动条宽度：.content 用 scrollbar-gutter 固定预留，顶栏 / 工具栏按它补右侧留白 */
+  --sbw: 8px;
   --font: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -29,9 +31,8 @@
     --shadow: none;
   }
   /* 深色模式下图标按钮的悬停底色改用提亮，避免黑色叠加看不见 */
-  .at-icon-btn { background:var(--chip); }
-  .at-icon-btn:hover { background:#464646; }
-  .at-icon-btn:active { background:#4F4F4F; }
+  .at-icon-btn:hover { background:rgba(255,255,255,.10); }
+  .at-icon-btn:active { background:rgba(255,255,255,.16); }
   .at-icon-btn.danger:hover { background:rgba(232,17,35,.22); }
 }
 * { margin:0; padding:0; box-sizing:border-box; }
@@ -72,6 +73,19 @@ body {
   .titlebar .tb-btn.close:hover { background:#C42B1C; }
 }
 
+/* 四角缩放热区：窗口无边框（frameless）时系统没有可拖的边框，
+   这里在四个角放 12px 的透明块，按下后由后端接管改窗口大小。
+   只放在角上，不影响标题栏拖动和内容区点击；最大化时整体隐藏。 */
+.rs-handle {
+  position:fixed; width:12px; height:12px; z-index:200;
+  -webkit-app-region:no-drag; app-region:no-drag;
+}
+.rs-handle[data-rs="nw"] { left:0; top:0; cursor:nwse-resize; }
+.rs-handle[data-rs="ne"] { right:0; top:0; cursor:nesw-resize; }
+.rs-handle[data-rs="sw"] { left:0; bottom:0; cursor:nesw-resize; }
+.rs-handle[data-rs="se"] { right:0; bottom:0; cursor:nwse-resize; }
+body.is-max .rs-handle { display:none; }
+
 .app { display:flex; flex:1; min-height:0; }
 
 /* 侧边栏 */
@@ -98,7 +112,9 @@ body {
 /* 主区 */
 .main { flex:1; display:flex; flex-direction:column; min-width:0; }
 .topbar {
-  display:flex; align-items:center; gap:12px; padding: 24px 32px 14px;
+  /* 右侧多留出滚动条宽度（--sbw，由 JS 实测），让搜索框与下方列表卡片的右边缘对齐 */
+  display:flex; align-items:center; gap:12px;
+  padding: 24px calc(32px + var(--sbw, 0px)) 14px 32px;
 }
 .topbar h1 { font-size:26px; font-weight:600; letter-spacing:-.3px; }
 .topbar .spacer { flex:1; }
@@ -121,27 +137,67 @@ body {
 .btn.danger-solid { background:#E81123; color:#fff; font-weight:600; }
 .btn.danger-solid:hover { background:#C81120; }
 
-.content { flex:1; overflow-y:auto; padding: 4px 32px 90px; }
+/* 滚动条常驻（overflow-y:scroll）：内容多寡、滚不滚动都固定占 8px，
+   卡片宽度恒定，不会出现「滚动时列表忽然变窄」。
+   （scrollbar-gutter:stable 在部分 WebView2 版本上不生效，常驻滚动条最稳；
+   轨道透明，没有可滚内容时看不到任何东西。） */
+/* 顶部留 12px 给卡片光晕（原先只有 4px，第一张卡的发光会被列表容器裁掉一条）；
+   为了保住 14px 的垂直节奏，分段栏 / 归档工具栏的底部内边距同步从 10 改成 2 */
+.content { flex:1; overflow-y:scroll; padding: 0 32px 90px; }
+/* 常驻的顶部留白：::before 是「粘」在滚动区顶部的 12px 页面底色块。
+   写在 padding 里不行——内边距会跟着内容一起滚走，滚动后卡片会直接贴到工具栏下沿，
+   看起来就是「顶部那条的高度被吃掉了」。用 sticky 让它永远占住这 12px：
+   不滚动时它就是第一张卡上方的留白（光晕照常显示，卡片层级更高），
+   滚动时它盖住钻上来的卡片，间距恒定。 */
+.content::before {
+  content:''; display:block; position:sticky; top:0; height:12px;
+  margin:0; background:var(--bg); z-index:2; pointer-events:none;
+}
 .content::-webkit-scrollbar { width:8px; }
+/* 设置页没有需要发光的卡片，保持原来的 4px 头顶间距 */
+.content.is-settings { padding-top:4px; }
+.content.is-settings::before { display:none; }
+.content::-webkit-scrollbar-track { background:transparent; }
 .content::-webkit-scrollbar-thumb { background:rgba(128,128,128,.3); border-radius:4px; }
 
 /* 卡片 */
 .card {
+  position:relative; /* 配合 hover 的 z-index，让光晕盖住后面卡片的底色而不是被它盖住 */
   background:var(--card); border:1px solid var(--border); border-radius:var(--radius);
   padding:16px 18px; margin-bottom:10px; display:flex; gap:14px; align-items:flex-start;
   transition:background .15s, border-color .15s, box-shadow .2s;
   animation: fadeIn .25s ease both;
 }
-/* 状态色边框：整圈 1px 淡状态色，左侧 1px 同一状态的实色（靠颜色而非粗细区分）；hover 时整圈加深并透出柔和光晕 */
-.card.overdue     { border-color:rgba(226,75,74,.45);  border-left:1px solid #E24B4A; }
-.card.due-today   { border-color:rgba(239,159,39,.45); border-left:1px solid #EF9F27; }
-.card.in-progress { border-color:rgba(29,158,117,.45); border-left:1px solid #1D9E75; }
-.card.not-started { border-color:rgba(0,103,192,.45);  border-left:1px solid #0067C0; }
-.card:hover { background:var(--card-hover); box-shadow:0 0 6px 1px rgba(128,128,128,.18); }
-.card.overdue:hover     { border-color:#E24B4A; box-shadow:0 0 8px 2px rgba(226,75,74,.18); }
-.card.due-today:hover   { border-color:#EF9F27; box-shadow:0 0 8px 2px rgba(239,159,39,.18); }
-.card.in-progress:hover { border-color:#1D9E75; box-shadow:0 0 8px 2px rgba(29,158,117,.18); }
-.card.not-started:hover { border-color:#0067C0; box-shadow:0 0 8px 2px rgba(0,103,192,.18); }
+/* 状态色边框：整圈 1px 淡状态色，左侧 1px 同一状态的实色（靠颜色而非粗细区分）。
+   --glow 是状态主色，--ga / --gb 是两层光的强度（近处柔光 / 远处晕染），hover 时统一取用。 */
+.card.overdue     { --glow:#E24B4A; --gr:rgba(226,75,74,.50);  --ga:rgba(226,75,74,.20);  --gb:rgba(226,75,74,.07);
+                    border-color:rgba(226,75,74,.45);  border-left:1px solid #E24B4A; }
+.card.due-today   { --glow:#EF9F27; --gr:rgba(239,159,39,.52); --ga:rgba(239,159,39,.22); --gb:rgba(239,159,39,.08);
+                    border-color:rgba(239,159,39,.45); border-left:1px solid #EF9F27; }
+.card.in-progress { --glow:#1D9E75; --gr:rgba(29,158,117,.50); --ga:rgba(29,158,117,.20); --gb:rgba(29,158,117,.07);
+                    border-color:rgba(29,158,117,.45); border-left:1px solid #1D9E75; }
+.card.not-started { --glow:#0067C0; --gr:rgba(0,103,192,.48);  --ga:rgba(0,103,192,.19);  --gb:rgba(0,103,192,.07);
+                    border-color:rgba(0,103,192,.45);  border-left:1px solid #0067C0; }
+/* hover：状态色柔光三层叠加 —— 1px 同色描边收紧轮廓，紧贴卡片一层柔光 + 一层极淡外晕（半径刻意做小，
+   只在卡片边缘周围 10~18px 内发光，不往列表缝隙里扩散）。
+   z-index 抬到相邻卡片之上，否则向下扩散的那半个光晕会被下一张卡片的白色底盖掉一条。 */
+.card:hover {
+  z-index:2;
+  background:var(--card-hover);
+  box-shadow:0 0 0 1px rgba(128,128,128,.18), 0 0 8px 1px rgba(128,128,128,.12);
+}
+.card.overdue:hover, .card.due-today:hover,
+.card.in-progress:hover, .card.not-started:hover {
+  border-color:var(--glow);
+  box-shadow:0 0 0 1px var(--gr), 0 0 9px 2px var(--ga), 0 0 18px 4px var(--gb);
+}
+/* 深色底上同色光更吃亮度，两层光各提一点，避免糊成一片看不见 */
+@media (prefers-color-scheme: dark) {
+  .card.overdue     { --ga:rgba(226,75,74,.24); --gb:rgba(226,75,74,.09); }
+  .card.due-today   { --ga:rgba(239,159,39,.24); --gb:rgba(239,159,39,.09); }
+  .card.in-progress { --ga:rgba(29,158,117,.24); --gb:rgba(29,158,117,.09); }
+  .card.not-started { --ga:rgba(0,103,192,.28);  --gb:rgba(0,103,192,.10); }
+}
 .card.dragging { opacity:.45; }
 .card.drag-over { border-top-color:var(--accent); }
 .repeat-badge {
@@ -159,9 +215,12 @@ body {
   display:inline-block; font-size:11px; font-weight:600; color:#fff; background:#1D9E75;
   border-radius:4px; padding:2px 7px; margin-left:6px; vertical-align:1px;
 }
+/* 列表里的备注最多显示 3 行，超出用省略号截断（详情弹窗仍显示全文） */
 .card-notes {
   font-size:12.5px; color:var(--text2); margin-bottom:7px;
-  max-width:100%; word-break:break-word; line-height:1.5;
+  max-width:100%; overflow-wrap:anywhere; line-height:1.5;
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3;
+  overflow:hidden;
 }
 .text-link { color:var(--accent); text-decoration:underline; cursor:pointer; }
 .text-link:hover { opacity:.8; }
@@ -190,6 +249,11 @@ body {
 .empty .big { font-size:52px; opacity:.5; }
 .empty p { font-size:14px; }
 .empty .empty-new { margin-top:6px; padding:11px 22px; font-size:14px; border-radius:var(--radius); }
+/* 窗口被拖到很矮时（最小高度只有屏幕 1/4），空状态不再按 60vh 居中，改为贴顶往下排，
+   底部留出悬浮「新建待办」按钮的位置，避免文字被它盖住 */
+@media (max-height: 560px) {
+  .empty { height:auto; padding:8px 0 96px; }
+}
 
 /* 筛选控制条 */
 .ctrlbar {
@@ -220,28 +284,35 @@ body {
 }
 .ctrlbar .ctl-sel:focus { outline:none; border-color:var(--accent); }
 .ctrlbar .range-tip { font-size:12px; color:var(--text3); }
-.scope-bar { padding: 0 32px 12px; margin-bottom:0; }
+/* 垂直节奏统一为 14px：顶栏底 14 → 工具栏顶；工具栏底 (2) + 内容区上内边距 (12) = 14 → 卡片顶。
+   待办页的「今天/本周/全部」也用同一个 2px，三处看起来等距（12px 那段留给卡片 hover 的光晕）。 */
+.scope-bar { padding: 0 calc(32px + var(--sbw, 0px)) 2px 32px; margin-bottom:0; }
 
 /* 归档树：年 → 周/月 → 待办 */
+/* 归档工具栏放在滚动区外面（#atbarSlot），滚动列表时它完全不动。
+   不要再改回 position:sticky：sticky 元素在贴顶前会跟着列表往上滑一段
+   （padding + top:-4px 那套还要处理漏字），滚动时看起来就在「往上移」。 */
+.atbar-slot { padding: 0 calc(32px + var(--sbw, 0px)) 2px 32px; flex:none; }
+.atbar-slot:empty { display:none; }
 .atbar {
-  display:flex; align-items:center; gap:8px; margin-bottom:14px; flex-wrap:wrap;
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap;
 }
 .atbar .spacer { flex:1; }
-/* 工具栏按钮（方案 F）：图标 + 文字，宽度自适应；常态浅灰底，悬停再加深 */
-.at-tools { display:flex; align-items:center; gap:8px; margin-left:6px; }
+/* 工具栏按钮（方案 C 的图标质感 + 方案 F 的文字）：默认无底色，悬停才出现浅灰底 */
+.at-tools { display:flex; align-items:center; gap:4px; margin-left:6px; }
 .at-icon-btn {
   position:relative;
-  height:26px; padding:0 10px 0 8px; gap:5px; flex:none;
+  height:26px; padding:0 9px 0 7px; gap:5px; flex:none;
   display:flex; align-items:center; justify-content:center;
-  background:#E9E9E9; border:1px solid transparent;
+  background:transparent; border:1px solid transparent;
   border-radius:7px; color:var(--text2); cursor:pointer;
-  font-family:var(--font); font-size:12px; line-height:1;
+  font-family:var(--font); font-size:12.5px; font-weight:600; line-height:1;
   transition:background .15s, color .15s, border-color .15s;
 }
 .at-icon-btn svg { width:15px; height:15px; display:block; flex:none; }
-.at-icon-btn .lbl { font-size:12px; line-height:1; color:inherit; white-space:nowrap; }
-.at-icon-btn:hover { background:#DFDFDF; color:var(--text); }
-.at-icon-btn:active { background:#D7D7D7; }
+.at-icon-btn .lbl { font-size:12.5px; font-weight:600; line-height:1; color:inherit; white-space:nowrap; }
+.at-icon-btn:hover { background:rgba(0,0,0,.06); color:var(--text); }
+.at-icon-btn:active { background:rgba(0,0,0,.10); }
 .at-icon-btn.danger { color:#D93025; }
 .at-icon-btn.danger:hover { background:rgba(232,17,35,.10); }
 .at-icon-btn::after {
@@ -255,16 +326,22 @@ body {
   transition:opacity .12s ease, transform .12s ease;
 }
 .at-icon-btn:hover::after { opacity:1; transform:translateX(-50%) translateY(0); }
+/* 没有 data-tip 的按钮不要生成气泡：content:attr() 取不到属性时会得到空字符串，
+   但背景和 padding 仍会画出来，悬停时就是按钮下方的一团黑色块 */
+.at-icon-btn:not([data-tip])::after { display:none; }
 /* 下拉菜单打开时收起提示气泡，避免与菜单重叠 */
 body.menu-open .at-icon-btn::after { opacity:0 !important; }
-/* 下拉菜单打开时收起提示气泡，避免与菜单重叠 */
-/* 固定宽度 + 等宽数字：选中数量从个位数涨到 6 位，右侧四个图标都不会位移 */
+/* 不再用固定 min-width（那会在「已选 0 项」右侧留一大块空白，和后面按钮的间距忽大忽小）；
+   改成给数字本身定宽，位数变化时右侧按钮最多移一个字宽，日常看不出跳动 */
 .at-count {
-  font-size:12.5px; color:var(--text2); margin-right:4px;
-  display:inline-block; min-width:92px; white-space:nowrap;
+  font-size:12.5px; font-weight:600; color:var(--text2); margin-right:2px;
+  display:inline-block; white-space:nowrap;
   font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1;
 }
-.at-count b { color:var(--accent); font-size:14px; }
+.at-count b {
+  display:inline-block; min-width:1.1em; text-align:center;
+  color:var(--accent); font-size:12.5px; font-weight:600;
+}
 .at-label { font-size:12px; color:var(--text2); }
 .btn.small.danger { color:#E81123; }
 .btn.small.danger:hover { background:rgba(232,17,35,.12); }
@@ -278,14 +355,25 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .at-caret.open { transform:rotate(90deg); }
 .at-num { font-size:11.5px; color:var(--text3); font-weight:400; }
 .at-year-body { border-top:1px solid var(--border); padding:10px 16px 14px; }
-.at-mode { display:flex; align-items:center; gap:0; font-size:12px; color:var(--text2); }
-.at-mode button {
-  border:1px solid var(--border); background:var(--chip); color:var(--text2);
-  padding:5px 13px; font-size:12px; cursor:pointer; font-family:var(--font);
+/* 周/月切换：整块 chip + 蓝色滑块平移，和「今天/本周/全部」同一套手感。
+   滑块用绝对定位的 .at-mode-thumb，切换时只改 transform，不重建 DOM（重建会瞬间跳位） */
+.at-mode {
+  position:relative; display:flex; align-items:center;
+  background:var(--chip); border:1px solid var(--border); border-radius:6px;
+  padding:2px; font-size:12.5px;
 }
-.at-mode button:first-child { border-radius:5px 0 0 5px; }
-.at-mode button:last-child { border-radius:0 5px 5px 0; border-left:none; }
-.at-mode button.active { position:relative; z-index:1; background:var(--accent); color:#fff; border-color:var(--accent); }
+.at-mode-thumb {
+  position:absolute; top:2px; bottom:2px; left:2px; width:calc(50% - 2px);
+  background:var(--accent); border-radius:4px; pointer-events:none;
+  transition:transform .26s cubic-bezier(.4,0,.2,1);
+}
+.at-mode button {
+  position:relative; z-index:1; flex:1; min-width:38px;
+  border:none; background:transparent; color:var(--text2); border-radius:4px;
+  padding:5px 12px; font-size:12.5px; font-weight:600; cursor:pointer; font-family:var(--font);
+  transition:color .22s ease;
+}
+.at-mode button.active { color:#fff; }
 .at-group { border:1px solid var(--border); border-radius:5px; margin-bottom:8px; overflow:hidden; }
 .at-group-head { display:flex; align-items:center; gap:8px; padding:9px 12px; background:var(--card-hover); }
 .at-year-head input[type=checkbox], .at-group-head input[type=checkbox], .at-item input[type=checkbox] {
@@ -371,17 +459,6 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .field .row { display:flex; gap:10px; }
 .field .row > * { flex:1; }
 .field .hint { font-size:11px; color:var(--text3); margin-top:5px; }
-/* 推迟时长：窗内直接选，不用原生下拉（提醒浮层里下拉容易被裁切） */
-.field .snooze-chips { display:flex; gap:8px; }
-.field .snooze-chips button {
-  flex:1; padding:7px 0; border:1px solid var(--border); border-radius:5px;
-  background:var(--bg); color:var(--text2); font-size:12.5px;
-  font-family:var(--font); cursor:pointer; transition:background .15s;
-}
-.field .snooze-chips button:hover { background:rgba(128,128,128,.14); }
-.field .snooze-chips button.sel {
-  background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600;
-}
 .date-pick {
   flex:1; text-align:left; background:var(--bg); border:1px solid var(--border);
   border-radius:5px; padding:10px 12px; font-size:13.5px; font-family:var(--font);
@@ -447,16 +524,37 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .err { color:#E81123; font-size:12px; min-height:16px; margin-top:4px; }
 
 /* 设置页 */
-.settings { max-width:620px; }
+/* 卡片要跟着窗口宽度伸缩：以前写死 max-width:620px，窗口拉宽后右边会空出一大条，
+   和待办/归档页的卡片对不上。这里改成占满内容区（右侧留给滚动条槽）。 */
+.settings { width:100%; }
 .settings .section {
   background:var(--card); border:1px solid var(--border); border-radius:var(--radius);
   padding:22px 24px; margin-bottom:14px;
 }
 .settings .section h3 { font-size:14px; font-weight:600; margin-bottom:18px; }
 .set-row { display:flex; align-items:center; padding:10px 0; gap:14px; }
-.set-row .info { flex:1; }
+.set-row .info { flex:1; min-width:0; }
 .set-row .info .t { font-size:13.5px; }
 .set-row .info .d { font-size:11.5px; color:var(--text3); margin-top:3px; }
+/* 备份目录可能是很长的路径，允许在任意位置折行，不能把行撑宽 */
+.set-row .info .d .bk-path { word-break:break-all; }
+/* 快捷键录制按钮：平时显示组合键，点一下进入录制态 */
+.hk-btn {
+  flex:none; min-width:132px; height:30px; padding:0 12px;
+  background:var(--card); border:1px solid var(--border); border-radius:5px;
+  color:var(--text); font-size:12.5px; font-family:var(--font);
+  cursor:pointer; transition:background .12s, border-color .12s, color .12s;
+  font-variant-numeric:tabular-nums;
+}
+.hk-btn:hover { background:rgba(128,128,128,.12); border-color:rgba(128,128,128,.45); }
+.hk-btn.recording {
+  background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600;
+  animation:hkPulse 1.1s ease-in-out infinite;
+}
+.hk-btn.bad { border-color:#E81123; color:#E81123; }
+@keyframes hkPulse { 0%,100%{ box-shadow:0 0 0 0 rgba(0,120,212,.35);} 50%{ box-shadow:0 0 0 4px rgba(0,120,212,0);} }
+.hk-hint { font-size:11.5px; color:var(--text3); margin-top:6px; }
+.hk-hint.warn { color:#E81123; }
 /* Win11 风格下拉：触发器 + 独立浮层（参考 Windows 设置页缩放下拉） */
 .win-select { position:relative; flex:none; }
 .win-sel-btn {
@@ -595,6 +693,7 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
         <button data-scope="all" id="scopeAll" onclick="setScope('all')">全部</button>
       </div>
     </div>
+    <div class="atbar-slot" id="atbarSlot"></div>
     <div class="content" id="content"></div>
   </div>
 </div>
@@ -688,21 +787,11 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 <!-- 提醒弹窗（右上角卡片） -->
 <div class="overlay remind-toast" id="remindOverlay">
   <div class="dialog" style="width:400px">
-    <button class="remind-close" id="remindClose" title="关闭">×</button>
+    <button class="remind-close" id="remindClose" title="关闭（1 小时后再提醒）">×</button>
     <h2>⏰ 待办提醒</h2>
     <div id="remindBody"></div>
-    <div class="field" style="margin-top:18px">
-      <label>推迟时长</label>
-      <div class="snooze-chips" id="snoozeChips">
-        <button type="button" data-min="1">1 分钟</button>
-        <button type="button" class="sel" data-min="5">5 分钟</button>
-        <button type="button" data-min="10">10 分钟</button>
-        <button type="button" data-min="30">30 分钟</button>
-      </div>
-    </div>
     <div class="dialog-actions">
       <button class="btn" id="remindProgress">进行中</button>
-      <button class="btn" id="remindSnooze">推迟</button>
       <button class="btn primary" id="remindDone">已完成</button>
     </div>
   </div>
@@ -738,6 +827,12 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 
 <!-- Win11 风格下拉浮层（设置页复用） -->
 <div class="win-sel-menu" id="winSelMenu" hidden></div>
+
+<!-- 四角缩放热区：窗口无边框，靠这四个角接管鼠标拖拽改窗口大小 -->
+<div class="rs-handle" data-rs="nw"></div>
+<div class="rs-handle" data-rs="ne"></div>
+<div class="rs-handle" data-rs="sw"></div>
+<div class="rs-handle" data-rs="se"></div>
 
 <!-- 日期选择日历（仿 Windows 日历浮层） -->
 <div class="cal-pop" id="calPopup">

@@ -8,7 +8,7 @@ let state = {
   archiveFilter: null, archiveFilterLoaded: false, archiveYears: [],
   // 归档树：按年展开、每年按周/月分组、勾选批量操作
   at: { items: null, openYears: {}, groupMode: 'week', openGroups: {}, selected: {}, yearGroups: {}, loaded: false },
-  archiveNoteId: null, snoozeMinutes: 5,
+  archiveNoteId: null,
   winSelects: {}, openWinSelect: null
 };
 
@@ -154,11 +154,22 @@ $('search').addEventListener('input', e => {
 });
 $('search').addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
 
+// 顶栏 / 工具栏的右边缘要和列表卡片对齐：滚动条占掉的宽度由 CSS 变量 --sbw 统一补偿。
+// 不再用 JS 实测（内容换 innerHTML 的瞬间量到 0，会让 padding 在 32/40 之间来回跳，
+// 滚动时看起来「内容缩了一下」）；.content 上加了 scrollbar-gutter:stable，
+// 位置恒定预留，--sbw 与 ::-webkit-scrollbar 的 width 保持一致即可。
+
 // ---------- 渲染 ----------
 async function render() {
   const seq = ++renderSeq;
-  if (state.page === 'settings') { renderSettings(); return; }
+  // 归档工具栏是独立的、不随内容滚动的一行；切到别的页面要清掉，否则会留在顶部
+  if (state.page !== 'archive') {
+    const slot = $('atbarSlot');
+    if (slot && slot.innerHTML) slot.innerHTML = '';
+  }
+  if (state.page === 'settings') { $('content').classList.add('is-settings'); renderSettings(); return; }
   const c = $('content');
+  c.classList.remove('is-settings'); // 只有设置页不需要给卡片光晕留头顶空间
   if (state.page === 'todos') {
     const all = await pywebview.api.active();
     if (seq !== renderSeq) return; // 已有更新的渲染请求，丢弃旧结果
@@ -192,6 +203,16 @@ async function render() {
 }
 
 // ---------- 归档树（年 → 周/月 → 待办） ----------
+// 「周/月」滑块的位置 + 文字高亮：只改 transform 和 class，不重建 DOM，滑块才会滑过去
+function syncAtMode(mode) {
+  const bar = $('atbarSlot');
+  if (!bar) return;
+  const th = bar.querySelector('.at-mode-thumb');
+  if (th) th.style.transform = `translateX(${mode === 'month' ? 100 : 0}%)`;
+  bar.querySelectorAll('.at-mode button').forEach((b, i) => {
+    b.classList.toggle('active', (i === 0) === (mode === 'week'));
+  });
+}
 async function renderArchiveTree(seq) {
   const at = state.at;
   if (!at.loaded) {
@@ -228,28 +249,39 @@ async function renderArchiveTree(seq) {
       { value: 'txt',  label: '文本 (.txt)' }
     ]
   };
-  let html = `<div class="atbar">
+  // 工具栏渲染到滚动区外面的 #atbarSlot，列表滚动时它一动不动。
+  // 骨架只建一次：切换周/月时若重建整块 innerHTML，滑块会「瞬间跳位」滑不过去。
+  const slot = $('atbarSlot');
+  if (!slot.querySelector('.atbar')) {
+    slot.innerHTML = `<div class="atbar">
     <span class="at-count">已选 <b id="atSelCount">${selCount}</b> 项</span>
     <div class="at-tools">
-      <button class="at-icon-btn" data-tip="全选所有" aria-label="全选所有" onclick="atSelectAll()">
+      <button class="at-icon-btn" aria-label="全选所有" onclick="atSelectAll()">
         <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.9h4.6M2.8 9h4.6M2.8 13.1h4.6"/><path d="M9.5 9.2l2.3 2.3 3.9-4.9"/></svg><span class="lbl">全选</span>
       </button>
-      <button class="at-icon-btn" data-tip="清空选择" aria-label="清空选择" onclick="atClearSelect()">
-        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l8 8M13 5l-8 8"/></svg><span class="lbl">清空</span>
+      <button class="at-icon-btn" aria-label="取消选择" onclick="atClearSelect()">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l8 8M13 5l-8 8"/></svg><span class="lbl">取消</span>
       </button>
-      <button class="at-icon-btn danger" data-tip="删除选中" aria-label="删除选中" onclick="atDeleteSelected()">
+      <button class="at-icon-btn danger" aria-label="删除选中" onclick="atDeleteSelected()">
         <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.1h12"/><path d="M7.1 5.1V3.5c0-.4.3-.7.7-.7h2.4c.4 0 .7.3.7.7v1.6"/><path d="M4.7 5.1l.66 9.3c.04.5.46.9.96.9h5.36c.5 0 .92-.4.96-.9l.66-9.3"/><path d="M7.6 7.9v4.4M10.4 7.9v4.4"/></svg><span class="lbl">删除</span>
       </button>
-      <button class="at-icon-btn" data-tip="导出选中" aria-label="导出选中" onclick="atExportClick(event)">
+      <button class="at-icon-btn" aria-label="导出选中" onclick="atExportClick(event)">
         <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11.9V3.1"/><path d="M5.7 6.4L9 3.1l3.3 3.3"/><path d="M3.2 12.4v1.9c0 .6.4 1 1 1h9.6c.6 0 1-.4 1-1v-1.9"/></svg><span class="lbl">导出</span>
       </button>
     </div>
     <div class="spacer"></div>
     <div class="at-mode">
+      <span class="at-mode-thumb" style="transform:translateX(${curMode==='month'?100:0}%)"></span>
       <button class="${curMode==='week'?'active':''}" onclick="atSetGroupBy('week')">周</button>
       <button class="${curMode==='month'?'active':''}" onclick="atSetGroupBy('month')">月</button>
     </div>
   </div>`;
+  } else {
+    const cnt = $('atSelCount');
+    if (cnt) cnt.textContent = selCount;
+  }
+  syncAtMode(curMode);
+  let html = '';
 
   if (!all.length) {
     html += `<div class="empty"><div class="big">▤</div><p>还没有归档记录</p></div>`;
@@ -387,8 +419,10 @@ window.atToggleYear = (year) => {
   render();
 };
 window.atSetGroupBy = (mode) => {
+  if (state.at.groupMode === mode) return;
   state.at.groupMode = mode;
   state.at.openGroups = {};
+  syncAtMode(mode);   // 滑块自己滑过去；列表直接换，不做淡入（用户反馈闪一下很难受）
   render();
 };
 window.atToggleGroup = (gid) => {
@@ -861,12 +895,16 @@ $('completeOk').addEventListener('click', async () => {
   render();
 });
 
-// 删除统一走二次确认弹窗
-function askConfirm(title, body, onOk) {
+// 删除 / 恢复统一走二次确认弹窗；删除是危险操作（红色按钮），恢复是普通操作
+function askConfirm(title, body, onOk, opts) {
+  opts = opts || {};
+  const okBtn = $('confirmOk');
   $('confirmTitle').textContent = title;
   $('confirmBody').textContent = body;
+  okBtn.textContent = opts.okText || '删除';
+  okBtn.className = 'btn ' + (opts.danger === false ? 'primary' : 'danger-solid');
   $('confirmOverlay').classList.add('show');
-  $('confirmOk').onclick = async () => {
+  okBtn.onclick = async () => {
     $('confirmOverlay').classList.remove('show');
     await onOk();
   };
@@ -885,9 +923,12 @@ window.deleteTodo = async (id) => {
   });
 };
 window.restoreTodo = async (id) => {
-  await pywebview.api.restore(id);
-  if (state.page === 'archive') { state.at.loaded = false; delete state.at.selected[id]; }
-  render();
+  const t = await pywebview.api.get(id);
+  askConfirm('恢复为待办', `确定要把「${t ? t.title : '这条事项'}」恢复为待办吗？恢复后它会回到待办列表，并按原时间重新安排提醒。`, async () => {
+    await pywebview.api.restore(id);
+    if (state.page === 'archive') { state.at.loaded = false; delete state.at.selected[id]; }
+    render();
+  }, { okText: '恢复', danger: false });
 };
 
 // 归档项编辑完成情况：仅通过编辑按钮触发（双击为只读详情）
@@ -1056,15 +1097,21 @@ async function openEdit(id) {
   $('editTitle').textContent = id ? '编辑待办' : '新建待办';
   $('fTitle').value = t ? t.title : '';
   $('fNotes').value = t ? (t.notes||'') : '';
-  // 新建默认落在「今天」，这样默认视图（今天）里能立刻看到刚建的待办
-  const today = ymd(new Date());
-  const dueVal = (t && t.due_at) ? t.due_at : `${today} 10:00:00`;
+  // 新建默认落在「今天」，这样默认视图（今天）里能立刻看到刚建的待办；
+  // 时间默认按一个工作日：09:00 开始、17:00 结束。
+  // 已经过了 17:00 则默认落到明天，避免刚建完就显示已逾期、并立刻弹到期提醒。
+  const now = new Date();
+  const base = now.getHours() >= 17
+    ? new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+    : now;
+  const today = ymd(base);
+  const dueVal = (t && t.due_at) ? t.due_at : `${today} 17:00:00`;
   const startVal = (t && t.start_at) ? t.start_at
     : (t && t.due_at ? t.due_at : `${today} 09:00:00`);
   setDateButton('start', startVal.slice(0, 10));
   $('fStartTime').value = startVal.slice(11, 16) || '09:00';
   setDateButton('end', dueVal.slice(0, 10));
-  $('fEndTime').value = dueVal.slice(11, 16) || '10:00';
+  $('fEndTime').value = dueVal.slice(11, 16) || '17:00';
   $('fBefore').value = String(t ? t.remind_before : 0);
   $('fRepeat').value = (t && t.repeat_rule) || 'none';
   // 重复配置区：编辑时回填原配置，新建时用默认时分
@@ -1111,13 +1158,17 @@ $('editSave').addEventListener('click', async () => {
 });
 
 // ---------- 提醒弹窗 ----------
-// 推迟时长按钮：在提醒卡片内直接选，无原生下拉浮层，不会被裁切
-document.querySelectorAll('#snoozeChips button').forEach(btn => {
-  btn.addEventListener('click', () => {
-    state.snoozeMinutes = +btn.dataset.min;
-    document.querySelectorAll('#snoozeChips button').forEach(b => b.classList.toggle('sel', b === btn));
-  });
-});
+// 「关掉但没处理」统一按 1 小时后再提醒（右上角 ×、Esc、5 秒自动消失都走这里）
+const CLOSE_DEFER_MINUTES = 60;
+window.closeRemindOverlay = async () => {
+  clearTimeout(state.remindHideTimer);
+  const rid = state.remindData && state.remindData.rid;
+  $('remindOverlay').classList.remove('show');
+  state.remindData = null; // 先清状态，避免连点重复推迟
+  if (rid) { try { await pywebview.api.snooze(rid, CLOSE_DEFER_MINUTES); } catch (e) {} }
+  render();
+};
+// 提醒弹窗不再提供「推迟几分钟」：关掉就等于 1 小时后再提醒
 window.showReminder = (payload) => {
   state.remindData = payload;
   const when = payload.start_at ? `${formatDue(payload.start_at)} → ${formatDue(payload.due_at)}` : formatDue(payload.due_at);
@@ -1129,24 +1180,20 @@ window.showReminder = (payload) => {
     ${inProgress ? `<div style="font-size:12px;color:#1D9E75;margin-top:6px;font-weight:600">● 进行中</div>` : ''}
     ${payload.snooze_count ? `<div style="font-size:12px;color:var(--text3);margin-top:4px">已推迟 ${payload.snooze_count} 次</div>` : ''}
     ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px">${linkify(payload.notes)}</div>` : ''}`;
-  // 进行中的提醒：只能「推迟」或「已完成」，不再显示「进行中」
+  // 进行中的提醒：只能「已完成」，不再显示「进行中」
   $('remindProgress').style.display = inProgress ? 'none' : '';
   $('remindOverlay').classList.add('show');
   // 按设置决定停留：flash=置顶5秒后自动消失；sticky=一直置顶直到手动处理
   clearTimeout(state.remindHideTimer);
   pywebview.api.get_setting('remind_stay').then(stay => {
     if (stay === 'flash') {
-      state.remindHideTimer = setTimeout(() => {
-        $('remindOverlay').classList.remove('show');
-        state.remindData = null;
-      }, 5000);
+      // 5 秒内没点任何按钮：同「关闭」，1 小时后再提醒，不能直接消耗掉这条提醒
+      state.remindHideTimer = setTimeout(() => { closeRemindOverlay(); }, 5000);
     }
   }).catch(() => {});
 };
 $('remindClose').addEventListener('click', () => {
-  clearTimeout(state.remindHideTimer);
-  $('remindOverlay').classList.remove('show');
-  state.remindData = null;
+  closeRemindOverlay();
 });
 $('remindProgress').addEventListener('click', async () => {
   if (!state.remindData) return;
@@ -1158,16 +1205,6 @@ $('remindProgress').addEventListener('click', async () => {
   // 后端会把开始提醒关掉，并把到期提醒重排到结束时间；这里不能再 mark_triggered，
   // 否则提前弹出的到期提醒会被一并取消，到结束时间就不提醒了。
   await pywebview.api.set_in_progress(tid, true, rid);
-  render();
-});
-$('remindSnooze').addEventListener('click', async () => {
-  if (!state.remindData) return;
-  const rid = state.remindData.rid;
-  const minutes = state.snoozeMinutes;
-  clearTimeout(state.remindHideTimer);
-  $('remindOverlay').classList.remove('show');
-  state.remindData = null; // 先清状态，避免连点重复推迟
-  await pywebview.api.snooze(rid, minutes);
   render();
 });
 $('remindDone').addEventListener('click', async () => {
@@ -1288,19 +1325,146 @@ document.addEventListener('keydown', ev => {
 document.addEventListener('scroll', closeWinSelect, true);
 window.addEventListener('resize', closeWinSelect);
 
+// ---------- 全局快捷键 ----------
+// 保存的是规范化字符串（ctrl+alt+n），显示时转成 Ctrl + Alt + N；后端负责真正注册。
+const HK_KEY_LABEL = {
+  space: 'Space', enter: 'Enter', tab: 'Tab', esc: 'Esc', backspace: 'Backspace',
+  insert: 'Insert', delete: 'Delete', home: 'Home', end: 'End',
+  pageup: 'PageUp', pagedown: 'PageDown', left: '←', right: '→', up: '↑', down: '↓',
+  nummul: '小键盘 *', numadd: '小键盘 +', numsub: '小键盘 -', numdot: '小键盘 .', numdiv: '小键盘 /'
+};
+function hkLabel(combo) {
+  return String(combo || '').split('+').filter(Boolean).map(t => {
+    if (t === 'ctrl') return 'Ctrl';
+    if (t === 'shift') return 'Shift';
+    if (t === 'alt') return 'Alt';
+    if (t === 'win') return 'Win';
+    if (/^f([1-9]|1\d|2[0-4])$/.test(t)) return t.toUpperCase();
+    if (/^num\d$/.test(t)) return '小键盘 ' + t.slice(3);
+    if (HK_KEY_LABEL[t]) return HK_KEY_LABEL[t];
+    return t.length === 1 ? t.toUpperCase() : t;
+  }).join(' + ');
+}
+function hkBtnHtml(action, hk) {
+  const info = (hk && hk[action]) || {};
+  const ok = info.ok !== false;
+  const tip = ok ? '点击修改' : '未生效：' + (info.error || '可能被其他程序占用');
+  return `<button class="hk-btn${ok ? '' : ' bad'}" data-hk="${action}" title="${esc(tip)}"
+    onclick="recordHotkey('${action}', this)">${esc(hkLabel(info.combo))}</button>`;
+}
+// 键盘事件 code → 后端认识的主键名（用 code 而不是 key，避免输入法/键盘布局影响）
+function hkToken(ev) {
+  const code = ev.code || '';
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit\d$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1\d|2[0-4])$/.test(code)) return code.toLowerCase();
+  if (/^Numpad\d$/.test(code)) return 'num' + code.slice(6);
+  const map = {
+    Space: 'space', Enter: 'enter', NumpadEnter: 'enter', Tab: 'tab',
+    Escape: 'esc', Backspace: 'backspace', Insert: 'insert', Delete: 'delete',
+    Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
+    ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down',
+    Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+    Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+    NumpadMultiply: 'nummul', NumpadAdd: 'numadd', NumpadSubtract: 'numsub',
+    NumpadDecimal: 'numdot', NumpadDivide: 'numdiv'
+  };
+  return map[code] || '';
+}
+let hkRec = null;   // 正在录制的项：{ action, btn, prev }
+function hkHint(text, warn) {
+  const el = $('hkHint');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('warn', !!warn);
+}
+function endHotkeyRecord() {
+  if (!hkRec) return;
+  hkRec.btn.classList.remove('recording');
+  hkRec.btn.textContent = hkRec.prev;
+  hkRec = null;
+}
+window.recordHotkey = function (action, btn) {
+  const same = !!(hkRec && hkRec.action === action);
+  endHotkeyRecord();
+  if (same) { hkHint('已取消录制', false); return; }   // 再点一次同一个 = 取消
+  hkRec = { action: action, btn: btn, prev: btn.textContent };
+  btn.classList.add('recording');
+  btn.textContent = '请按下组合键…';
+  hkHint('正在录制：直接按下组合键即可保存，Esc 取消', false);
+};
+// 录制态下抢在其它键盘处理（Esc 关弹窗、搜索框输入等）之前接管
+document.addEventListener('keydown', function (ev) {
+  if (!hkRec) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (hkRec.saving) return;   // 正在写盘，别让连按把第二次组合也提交上去
+  const k = ev.key;
+  if (k === 'Control' || k === 'Shift' || k === 'Alt' || k === 'Meta') return;  // 只按了修饰键
+  if (k === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
+    endHotkeyRecord(); hkHint('已取消录制', false); return;
+  }
+  const key = hkToken(ev);
+  if (!key) { hkHint('这个按键不支持，换成字母 / 数字 / F1~F24 等', true); return; }
+  const mods = [];
+  if (ev.ctrlKey) mods.push('ctrl');
+  if (ev.shiftKey) mods.push('shift');
+  if (ev.altKey) mods.push('alt');
+  if (ev.metaKey) mods.push('win');
+  if (!mods.length) { hkHint('必须至少带一个 Ctrl / Shift / Alt / Win 修饰键', true); return; }
+  saveHotkey(hkRec.action, mods.concat([key]).join('+'));
+}, true);
+
+async function saveHotkey(action, combo) {
+  if (hkRec) { hkRec.saving = true; hkRec.btn.textContent = '保存中…'; }
+  let r = null;
+  try { r = await pywebview.api.set_hotkey(action, combo); }
+  catch (e) { r = { ok: false, error: '保存失败：' + e }; }
+  endHotkeyRecord();
+  if (!r || !r.ok) {
+    const msg = (r && r.error) || '请换一个组合再试';
+    toast('快捷键没改成', msg, true);
+    hkHint(msg, true);
+    renderSettings();
+    return;
+  }
+  toast('快捷键已更新', hkLabel(r.combo), true);
+  renderSettings();
+}
+window.resetHotkeys = async function () {
+  let r = null;
+  try { r = await pywebview.api.reset_hotkeys(); }
+  catch (e) { r = { ok: false, error: String(e) }; }
+  if (r && r.ok) toast('已恢复默认快捷键', '', true);
+  else toast('部分快捷键未能注册', (r && r.error) || '', true);
+  renderSettings();
+};
+
 // ---------- 设置页 ----------
+// 备份保留时长的人类可读写法：整月按 30 天折算（90 天 = 3 个月），非整月就写天数
+function backupKeepLabel(days) {
+  const n = +days || 30;
+  if (n % 30 === 0 && n >= 30) return (n / 30) + ' 个月';
+  return n + ' 天';
+}
 async function renderSettings() {
   closeWinSelect();
   // 这些读取互不依赖，并行发起，减少 JS ↔ Python 桥接的串行等待
-  const [auto, path, closeActionRaw, remindStayRaw, backupInfo] = await Promise.all([
+  const [auto, path, closeActionRaw, remindStayRaw, backupInfo, hotkeys] = await Promise.all([
     pywebview.api.get_autostart(),
     pywebview.api.db_path(),
     pywebview.api.get_setting('close_action'),
     pywebview.api.get_setting('remind_stay'),
-    pywebview.api.get_backup_info()
+    pywebview.api.get_backup_info(),
+    pywebview.api.get_hotkeys()
   ]);
   const closeAction = closeActionRaw || 'tray';
   const remindStay = remindStayRaw || 'sticky';
+  const bkKeep = backupInfo.keep || 30;
+  const bkKeepDesc = '备份保留多久，过期的自动清理';
+  const bkDirDesc = backupInfo.dir
+    ? `<span class="bk-path">${esc(backupInfo.dir)}</span>`
+    : '自动备份文件保存的位置';
   $('content').innerHTML = `<div class="settings">
     <div class="section">
       <h3>常规</h3>
@@ -1320,7 +1484,7 @@ async function renderSettings() {
         })}
       </div>
       <div class="set-row">
-        <div class="info"><div class="t">提醒停留</div><div class="d">右上角提醒出现后如何消失</div></div>
+        <div class="info"><div class="t">提醒停留</div><div class="d">提醒弹出后如何消失；关闭或 5 秒自动消失都会在 1 小时后再提醒</div></div>
         ${winSelectHtml('remindStay', {
           value: remindStay,
           options: [
@@ -1334,12 +1498,26 @@ async function renderSettings() {
     <div class="section">
       <h3>数据管理</h3>
       <div class="set-row">
-        <div class="info"><div class="t">自动备份</div><div class="d">每天整点自动备份一次到指定目录${backupInfo.dir ? `<br>当前目录：${esc(backupInfo.dir)}` : ''}${backupInfo.last ? `<br>上次备份：${esc(backupInfo.last)}` : ''}</div></div>
+        <div class="info"><div class="t">自动备份</div><div class="d">每小时自动备份一次</div></div>
         <div class="toggle ${backupInfo.enabled?'on':''}" onclick="toggleAutoBackup(this)"></div>
       </div>
       <div class="set-row" id="backupDirRow" style="${backupInfo.enabled?'':'display:none'}">
-        <div class="info"><div class="t">备份目录</div><div class="d">自动备份文件保存的位置</div></div>
+        <div class="info"><div class="t">备份目录</div><div class="d">${bkDirDesc}</div></div>
         <button class="btn" onclick="chooseBackupDir()">选择目录</button>
+      </div>
+      <div class="set-row" id="backupKeepRow" style="${backupInfo.enabled?'':'display:none'}">
+        <div class="info"><div class="t">备份保留</div><div class="d">${bkKeepDesc}</div></div>
+        ${winSelectHtml('backupKeep', {
+          value: String(bkKeep),
+          options: [
+            { value: '7', label: '7 天' },
+            { value: '15', label: '15 天' },
+            { value: '30', label: '1 个月' },
+            { value: '90', label: '3 个月' },
+            { value: '180', label: '6 个月' }
+          ],
+          onChange: 'setBackupKeep'
+        })}
       </div>
       <div class="set-row">
         <div class="info"><div class="t">备份数据</div><div class="d">把所有待办和归档导出为 .db 文件保存到本机</div></div>
@@ -1353,7 +1531,18 @@ async function renderSettings() {
     </div>
     <div class="section">
       <h3>快捷键</h3>
-      <div class="path">Ctrl + Alt + N　新建待办<br>Ctrl + Alt + R　显示 / 隐藏窗口</div>
+      <div class="set-row">
+        <div class="info"><div class="t">新建待办</div><div class="d">点右侧按钮后直接按下想要的组合键；组合里必须带 Ctrl / Shift / Alt / Win</div></div>
+        ${hkBtnHtml('new', hotkeys)}
+      </div>
+      <div class="set-row">
+        <div class="info"><div class="t">显示 / 隐藏窗口</div><div class="d">全局生效，主窗口在托盘里也能用</div></div>
+        ${hkBtnHtml('toggle', hotkeys)}
+      </div>
+      <div class="set-row" style="padding-bottom:0">
+        <div class="info"><div class="hk-hint" id="hkHint">录制时按 Esc 取消；改完立即生效，不用重启。</div></div>
+        <button class="btn" onclick="resetHotkeys()">恢复默认</button>
+      </div>
     </div>
     <div class="section">
       <h3>关于</h3>
@@ -1378,7 +1567,7 @@ window.restoreData = () => {
       $('dataStatus').textContent = r.msg || '';
       $('dataStatus').className = 'data-status ' + (r.ok ? 'ok' : 'err');
     }
-  });
+  }, { okText: '覆盖恢复' });
 };
 window.toggleAutostart = async (el) => {
   const on = await pywebview.api.toggle_autostart();
@@ -1403,6 +1592,13 @@ window.toggleAutoBackup = async (el) => {
   el.classList.toggle('on', on);
   const row = $('backupDirRow');
   if (row) row.style.display = on ? '' : 'none';
+  const irow = $('backupKeepRow');
+  if (irow) irow.style.display = on ? '' : 'none';
+  renderSettings();
+};
+window.setBackupKeep = async (value) => {
+  const days = await pywebview.api.set_backup_keep(value);
+  toast('备份保留', '已改为保留最近 ' + backupKeepLabel(days) + '的备份', true);
   renderSettings();
 };
 window.chooseBackupDir = async () => {
@@ -1414,8 +1610,20 @@ window.chooseBackupDir = async () => {
 
 // ---------- 自绘标题栏 ----------
 // 只允许标题栏 / 侧边栏空白区拖动窗口。
-// pywebview 的 easy_drag 会在 window 上监听 mousedown；这里在捕获阶段提前截断
-// 非拖动区的 mousedown，避免详情弹窗里拖选文字时把整个窗口拖走。
+// pywebview 的拖动是「每帧调一次 move」的 JS 实现；窗口最大化时那样会不停修改一个
+// 已最大化窗口的位置，和后台「把窗口摆到工作区」的逻辑互相抢，整屏会连续闪烁。
+// 所以最大化时拦下它的 mousedown，改用系统原生的拖动标题栏（Windows 会自动把窗口
+// 还原成浮动窗口并跟随光标，还自带拖到屏幕边缘分屏）。
+let isMaximized = false;
+document.addEventListener('mousedown', e => {
+  if (!isMaximized || e.button !== 0) return;
+  if (!e.target.closest('.pywebview-drag-region')) return;
+  if (e.target.closest('.tb-actions, .nav-item, button, input, a, .win-sel-menu, .cal-pop')) return;
+  e.stopPropagation(); // 捕获阶段截断，body 上 pywebview 的拖动监听收不到
+  if (window.pywebview && pywebview.api && pywebview.api.win_start_drag) {
+    pywebview.api.win_start_drag();
+  }
+}, true);
 document.addEventListener('mousedown', e => {
   const inDragRegion = !!e.target.closest('.pywebview-drag-region');
   const noDrag = !!e.target.closest('.tb-actions, .nav-item, button, input, a, .win-sel-menu, .cal-pop');
@@ -1423,11 +1631,29 @@ document.addEventListener('mousedown', e => {
   // 目标元素自己的 mousedown/click/dblclick 已经先执行，不受影响。
   if (!inDragRegion || noDrag) e.stopPropagation();
 });
+
+// 四角缩放：frameless 窗口没有系统边框可拖，四个角放了透明热区。
+// 按下后交给后端轮询光标改窗口大小（后端会夹住最小尺寸 900×600），
+// 这里不再自己算，否则会和 win32 的 SetWindowPos 打架。
+document.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  const handle = e.target.closest && e.target.closest('.rs-handle');
+  if (!handle) return;
+  e.preventDefault();   // 别触发拖选文本
+  e.stopPropagation();  // 也别让标题栏拖动接管
+  if (isMaximized) return;
+  if (window.pywebview && pywebview.api && pywebview.api.win_start_resize) {
+    pywebview.api.win_start_resize(handle.dataset.rs);
+  }
+}, true);
 const MAX_ICON = '<rect x="1.5" y="1.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1"/>';
 const RESTORE_ICON = '<rect x="2.5" y="0.8" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1"/>' +
   '<path d="M1.5 3.5v7h7" fill="none" stroke="currentColor" stroke-width="1"/>';
 
 function tbSyncMaxIcon(max) {
+  isMaximized = !!max;
+  // 最大化时四角缩放热区没有意义（也不能缩），直接隐藏
+  document.body.classList.toggle('is-max', !!max);
   const icon = $('tbMaxIcon');
   if (icon) icon.innerHTML = max ? RESTORE_ICON : MAX_ICON;
   const btn = $('tbMax');
@@ -1450,6 +1676,12 @@ window.addEventListener('pywebviewready', () => {
   render();
   if (window.pywebview && pywebview.api && pywebview.api.win_is_max) {
     pywebview.api.win_is_max().then(max => tbSyncMaxIcon(!!max)).catch(() => {});
+    // 用户也可能用 Win+↑ / 拖动还原 / 贴边分屏改变最大化状态，每秒对一次，
+    // 保证拖动分支用的是真实状态（窗口不可见时不必查）
+    setInterval(() => {
+      if (document.hidden) return;
+      pywebview.api.win_is_max().then(max => tbSyncMaxIcon(!!max)).catch(() => {});
+    }, 1000);
   }
 });
 render();

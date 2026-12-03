@@ -5,6 +5,7 @@ pywebview(WebView2) + SQLite + pystray 托盘 + PyInstaller 单文件打包
 数据目录: %LOCALAPPDATA%\\RemindMe
 """
 import os
+import re
 import sys
 import csv
 import json
@@ -125,6 +126,19 @@ def screen_size():
     except Exception:
         return 1707, 960
 
+def work_area():
+    """返回主显示器工作区 (x, y, w, h)，已去掉任务栏。
+    单位与 screen_size() 一致：DPI 未感知的逻辑像素，可直接喂给 create_window。"""
+    try:
+        u = ctypes.windll.user32
+        r = ctypes.wintypes.RECT()
+        if u.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0):  # SPI_GETWORKAREA
+            return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+    except Exception:
+        pass
+    w, h = screen_size()
+    return (0, 0, w, h)
+
 def res_path(rel):
     if getattr(sys, "frozen", False):
         root = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
@@ -145,6 +159,120 @@ def save_settings(s):
             json.dump(s, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+# ---------------- 自动备份 ----------------
+# 频率固定：每小时备份一次（同一小时只留一份），不提供配置。
+# 可配置的是**备份保留时长**，存 settings.json 的 backup_keep_days（单位：天）：
+# 超过这个时长的自动备份文件会被删除。最少 7 天，最多 6 个月（按 30 天/月折算 180 天），默认 1 个月。
+BACKUP_KEEP_MIN = 7
+BACKUP_KEEP_MAX = 180
+BACKUP_KEEP_DEFAULT = 30
+# 自动备份文件名，形如 RemindMe备份_20261203_2100.db；只清理匹配这个格式的文件
+BACKUP_NAME_RE = re.compile(r"^RemindMe备份_(\d{8})_(\d{4})\.db$")
+
+def clamp_backup_keep_days(value):
+    """把任意输入收敛到 7 ~ 180 天；非法值回落到默认 30 天。"""
+    try:
+        days = int(round(float(value)))
+    except (TypeError, ValueError):
+        return BACKUP_KEEP_DEFAULT
+    return max(BACKUP_KEEP_MIN, min(BACKUP_KEEP_MAX, days))
+
+def parse_backup_stamp(value):
+    """解析上次备份时间。旧版本存的是小时戳 '20261203_21'，一并兼容。"""
+    if not value or not isinstance(value, str):
+        return None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y%m%d_%H", "%Y%m%d_%H%M"):
+        try:
+            return datetime.strptime(value.strip(), fmt)
+        except ValueError:
+            continue
+    return None
+
+def backup_file_time(name):
+    """从自动备份文件名里取出时间；不是自动备份文件则返回 None。"""
+    m = BACKUP_NAME_RE.match(name)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M")
+    except ValueError:
+        return None
+
+# ---------------- 全局快捷键（可自定义） ----------------
+# 存 settings.json 里的 hotkey_new / hotkey_toggle，值形如 "ctrl+alt+n"（规范化后的字符串）
+DEFAULT_HOTKEYS = {"new": "ctrl+alt+n", "toggle": "ctrl+alt+r"}
+HOTKEY_LABELS = {"new": "新建待办", "toggle": "显示 / 隐藏窗口"}
+
+_MOD_KEYS = ("ctrl", "shift", "alt", "win")
+_MOD_VALUES = {"ctrl": 0x0002, "shift": 0x0004, "alt": 0x0001, "win": 0x0008}
+_MOD_NOREPEAT = 0x4000  # 按住不放不重复触发
+
+# 主键名 → 虚拟键码。字母/数字/F1~F24 由 _vk_of 现算，其余查表。
+_VK_SPECIAL = {
+    "space": 0x20, "enter": 0x0D, "tab": 0x09, "esc": 0x1B, "backspace": 0x08,
+    "insert": 0x2D, "delete": 0x2E, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "`": 0xC0, "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD, "\\": 0xDC,
+    ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF,
+    "num0": 0x60, "num1": 0x61, "num2": 0x62, "num3": 0x63, "num4": 0x64,
+    "num5": 0x65, "num6": 0x66, "num7": 0x67, "num8": 0x68, "num9": 0x69,
+    "nummul": 0x6A, "numadd": 0x6B, "numsub": 0x6D, "numdot": 0x6E, "numdiv": 0x6F,
+}
+
+
+def vk_of(key):
+    """主键名 → Windows 虚拟键码；不支持返回 None。"""
+    key = (key or "").strip().lower()
+    if len(key) == 1:
+        ch = key
+        if "a" <= ch <= "z":
+            return ord(ch.upper())
+        if "0" <= ch <= "9":
+            return ord(ch)
+    if key.startswith("f") and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
+        return 0x70 + int(key[1:]) - 1
+    return _VK_SPECIAL.get(key)
+
+
+def normalize_hotkey(combo):
+    """把 'Ctrl + Alt + N' 这类写法规范化成 'ctrl+alt+n'。
+
+    返回 (combo, err)：合法时 err 为空串；不合法时 combo 为 None。
+    """
+    if not isinstance(combo, str) or not combo.strip():
+        return None, "快捷键不能为空"
+    parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+    mods, key = [], None
+    for p in parts:
+        if p in _MOD_KEYS:
+            if p not in mods:
+                mods.append(p)
+        elif key is None:
+            key = p
+        else:
+            return None, "只能包含一个主键（字母、数字或 F1~F24 等）"
+    if key is None:
+        return None, "还差一个主键（字母、数字或 F1~F24 等）"
+    if not mods:
+        return None, "至少需要一个 Ctrl / Shift / Alt / Win 修饰键"
+    if vk_of(key) is None:
+        return None, "不支持的按键：%s" % key
+    order = [m for m in _MOD_KEYS if m in mods]   # 固定顺序，避免同一组合出现两种写法
+    return "+".join(order + [key]), ""
+
+
+def hotkey_mods_vk(combo):
+    """规范化后的 combo → (修饰键掩码, 虚拟键码)。"""
+    norm, err = normalize_hotkey(combo)
+    if err:
+        return 0, 0
+    parts = norm.split("+")
+    mods = 0
+    for p in parts[:-1]:
+        mods |= _MOD_VALUES.get(p, 0)
+    return mods, vk_of(parts[-1]) or 0
 
 # ---------------- 开机自启 ----------------
 def is_autostart():
@@ -612,23 +740,68 @@ class Database:
         """
         with self.conn() as c:
             c.execute("UPDATE todos SET in_progress=? WHERE id=?", (1 if value else 0, tid))
-            if not value:
-                return
-            # 进行中后不再需要开始提醒
-            c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='start' AND is_triggered=0", (tid,))
-            row = c.execute("SELECT due_at FROM todos WHERE id=?", (tid,)).fetchone()
-            due = self._dt(row["due_at"]) if row else None
-            now = datetime.now()
-            if due and due > now:
-                # 结束时间未到：保留唯一一条到期提醒，并在结束时间准点弹出
-                cur = c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE todo_id=? AND kind='due'",
-                                (self._ts(due), tid))
-                if cur.rowcount == 0:  # 旧数据可能没有到期提醒，补一条
-                    c.execute("INSERT INTO reminders(todo_id,fire_at,kind) VALUES(?,?,'due')",
-                              (tid, self._ts(due)))
-            else:
-                # 结束时间已过（或没有结束时间）：不再重复弹出
-                c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='due'", (tid,))
+            if value:
+                # 进行中后不再需要开始提醒，也不用每天催办
+                c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind IN ('start','nag') AND is_triggered=0", (tid,))
+                row = c.execute("SELECT due_at FROM todos WHERE id=?", (tid,)).fetchone()
+                due = self._dt(row["due_at"]) if row else None
+                now = datetime.now()
+                if due and due > now:
+                    # 结束时间未到：保留唯一一条到期提醒，并在结束时间准点弹出
+                    cur = c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE todo_id=? AND kind='due'",
+                                    (self._ts(due), tid))
+                    if cur.rowcount == 0:  # 旧数据可能没有到期提醒，补一条
+                        c.execute("INSERT INTO reminders(todo_id,fire_at,kind) VALUES(?,?,'due')",
+                                  (tid, self._ts(due)))
+                else:
+                    # 结束时间已过（或没有结束时间）：不再重复弹出
+                    c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='due'", (tid,))
+        # 取消「开始中」后，若仍处于「开始日期已过」的状态，恢复每日催办
+        if not value:
+            self.ensure_nags()
+
+    # ---- 每日催办（kind='nag'）----
+    # 开始时间已过、但用户一直没点「开始中」的待办，每天 09:00 弹一次，
+    # 直到点「开始中」或被完成。首次催办从次日开始：当天新建/当天开始的事项
+    # 不立刻弹，避免刚建完就跳提醒。
+    NAG_HOUR = 9
+
+    @classmethod
+    def _nag_fire_at(cls, now, day_offset=0):
+        """当天（或偏移若干天）的催办时刻 09:00。"""
+        return (now + timedelta(days=day_offset)).replace(
+            hour=cls.NAG_HOUR, minute=0, second=0, microsecond=0)
+
+    def ensure_nags(self):
+        """给「开始时间已过、仍未开始、未归档」的待办补一条催办提醒。
+
+        排除「今天新建且今天开始」的事项：刚建完就开始计时，立刻弹催办只会打扰；
+        这类事项从次日起才进入催办。提醒时间为今天 09:00，若已经过了 09:00
+        会立刻弹（下次轮询内），否则等到 09:00；弹过之后由 advance_nag 推到次日。
+        """
+        now = datetime.now()
+        now_s = self._ts(now)
+        today = now_s[:10]
+        fire = self._ts(self._nag_fire_at(now))
+        with self.conn() as c:
+            rows = c.execute("""SELECT t.id FROM todos t
+                WHERE t.is_archived=0 AND t.status=0 AND t.in_progress=0
+                  AND t.start_at IS NOT NULL AND t.start_at<>'' AND t.start_at<=?
+                  AND (substr(t.start_at,1,10) < ?
+                       OR substr(COALESCE(t.created_at,''),1,10) < ?)
+                  AND NOT EXISTS (SELECT 1 FROM reminders r
+                                  WHERE r.todo_id=t.id AND r.kind='nag' AND r.is_triggered=0)""",
+                (now_s, today, today)).fetchall()
+            for row in rows:
+                c.execute("INSERT INTO reminders(todo_id,fire_at,kind) VALUES(?,?,'nag')",
+                          (row["id"], fire))
+        return len(rows)
+
+    def advance_nag(self, rid):
+        """催办弹过一次后推到明天 09:00，保持未触发状态以便每天再弹。"""
+        fire = self._ts(self._nag_fire_at(datetime.now(), 1))
+        with self.conn() as c:
+            c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE id=?", (fire, rid))
 
     def due_reminders(self):
         now = self._ts(datetime.now())
@@ -636,7 +809,8 @@ class Database:
             rows = c.execute("""SELECT r.id rid, r.snooze_count, r.kind rkind, t.*
                 FROM reminders r JOIN todos t ON t.id=r.todo_id
                 WHERE r.is_triggered=0 AND r.fire_at<=? AND t.is_archived=0
-                ORDER BY r.fire_at""", (now,)).fetchall()
+                ORDER BY CASE r.kind WHEN 'nag' THEN 1 ELSE 0 END, r.fire_at""",
+                (now,)).fetchall()
         return [dict(r) for r in rows]
 
     def mark_triggered(self, rid):
@@ -644,6 +818,12 @@ class Database:
             c.execute("UPDATE reminders SET is_triggered=1 WHERE id=?", (rid,))
 
     def snooze(self, rid, minutes):
+        with self.conn() as c:
+            row = c.execute("SELECT kind FROM reminders WHERE id=?", (rid,)).fetchone()
+        # 催办提醒没有「推迟几分钟」的语义：关掉就今天不再打扰，明天 09:00 再来
+        if row and row["kind"] == "nag":
+            self.advance_nag(rid)
+            return
         fire = self._ts(datetime.now() + timedelta(minutes=minutes))
         with self.conn() as c:
             c.execute("""UPDATE reminders SET fire_at=?,is_triggered=0,snooze_count=snooze_count+1
@@ -880,6 +1060,8 @@ class Api:
             if not was_max:
                 apply_maximized_bounds(self._app.window)
             u.ShowWindow(ctypes.c_void_p(hwnd), 9 if was_max else 3)  # SW_RESTORE / SW_MAXIMIZE
+            # SW_MAXIMIZE 会把窗口提到最前，顺手确认它没被塞进置顶层
+            clear_topmost(hwnd, "最大化切换")
             if not was_max:
                 # 系统偶尔不认 MaximizedBounds（例如刚换过任务栏位置），兜底摆正
                 fit_maximized_window(self._app.window)
@@ -887,6 +1069,132 @@ class Api:
         except Exception as e:
             _log("最大化切换失败: %s" % e)
             return False
+
+    def win_start_drag(self):
+        """最大化状态下的标题栏拖动：还原窗口并让窗口跟着光标走。
+
+        不走 pywebview 的「JS 每帧调 move」：那样每一帧都在改一个已最大化窗口的位置，
+        和后台「把窗口摆到工作区」互相抢，肉眼就是整屏连续闪烁。这里改成后台线程用
+        物理坐标轮询光标 + SetWindowPos（此时窗口已经还原成浮动窗口，只是平移，
+        不会再触发最大化/还原动画）。只按不拖（位移 < 4px）时不动窗口，相当于单击。
+        """
+        hwnd = self._win_hwnd()
+        if not hwnd:
+            return False
+        if _DRAG_STATE.get("active"):
+            return True
+        _DRAG_STATE["active"] = True
+        threading.Thread(target=self._drag_loop, args=(hwnd,),
+                         name="win-drag", daemon=True).start()
+        return True
+
+    def _drag_loop(self, hwnd):
+        u = ctypes.windll.user32
+        h = ctypes.c_void_p(hwnd)
+        pt = ctypes.wintypes.POINT()
+        try:
+            u.GetCursorPos(ctypes.byref(pt))
+            sx, sy = pt.x, pt.y
+            # 先等真正拖起来（位移超过 4px）再还原窗口，避免单击标题栏就把窗口还原
+            moved = False
+            for _ in range(120):  # 最多等 1.2 秒
+                if not (u.GetAsyncKeyState(0x01) & 0x8000):
+                    return  # 左键已松开：只是点了一下，不改变窗口状态
+                u.GetCursorPos(ctypes.byref(pt))
+                if abs(pt.x - sx) > 4 or abs(pt.y - sy) > 4:
+                    moved = True
+                    break
+                time.sleep(0.01)
+            if not moved:
+                return
+            # 记下按下点在整块屏幕里的相对位置：最大化窗口铺满工作区，
+            # 还原后用同一个比例在浮动窗口上取抓取点，窗口才像「跟着手上的点走」
+            area = _monitor_work_area(hwnd) or (0, 0, 1, 1)
+            rx = (sx - area[0]) / max(area[2], 1)
+            rx = min(max(rx, 0.0), 1.0)
+            u.ShowWindow(h, 9)  # SW_RESTORE：最大化 -> 浮动窗口
+            clear_topmost(hwnd, "拖动还原")
+            for _ in range(30):  # 等还原真正生效，否则读到的还是最大化时的矩形
+                if not u.IsZoomed(h):
+                    break
+                time.sleep(0.01)
+            time.sleep(0.02)
+            r = _win_rect(hwnd)
+            grab_x = min(max(int(rx * r[2]), 0), max(r[2] - 1, 0))
+            # 纵向抓取点收在标题栏内（标题栏 36 CSS px，按 DPI 换算），
+            # 否则从最大化状态按下时抓取点可能落在还原后窗口的上边缘之外
+            try:
+                dpi = u.GetDpiForWindow(h) or 96
+            except Exception:
+                dpi = 96
+            tb_h = max(int(36 * dpi / 96), 12)
+            grab_y = tb_h // 2
+            while self._app.running:
+                if not (u.GetAsyncKeyState(0x01) & 0x8000):
+                    break
+                if not u.IsWindow(hwnd):
+                    break
+                u.GetCursorPos(ctypes.byref(pt))
+                u.SetWindowPos(h, None, pt.x - grab_x, pt.y - grab_y, 0, 0,
+                               0x0001 | 0x0004 | 0x0010)  # NOSIZE | NOZORDER | NOACTIVATE
+                time.sleep(0.012)
+        except Exception as e:
+            _log(f"拖动窗口失败: {e}")
+        finally:
+            _DRAG_STATE["active"] = False
+
+    def win_start_resize(self, edge):
+        """四角缩放：按下角落热区后由后台线程轮询光标改窗口大小。
+
+        frameless 窗口没有系统边框可拖，所以这条路径自己算新矩形。最小尺寸与
+        create_window 的 min_size 保持一致（都是屏幕工作区的四分之一，逻辑像素），
+        按窗口 DPI 换算成物理像素后夹住，拖到最小也不会把界面挤坏。
+        """
+        hwnd = self._win_hwnd()
+        if not hwnd:
+            _log("缩放：找不到窗口句柄")
+            return False
+        if edge not in ("nw", "ne", "sw", "se"):
+            return False
+        if _DRAG_STATE.get("active") or _RESIZE_STATE.get("active"):
+            _log(f"缩放：已有操作在进行 edge={edge} drag={_DRAG_STATE} resize={_RESIZE_STATE}")
+            return True
+        _RESIZE_STATE["active"] = True
+        _log(f"缩放开始 edge={edge} hwnd={hwnd} rect={_win_rect(hwnd)}")
+        threading.Thread(target=self._resize_loop, args=(hwnd, edge),
+                         name="win-resize", daemon=True).start()
+        return True
+
+    def _resize_loop(self, hwnd, edge):
+        """按「按下点 → 当前光标」的位移改窗口矩形，左上角/右下角固定不动。"""
+        u = ctypes.windll.user32
+        h = ctypes.c_void_p(hwnd)
+        pt = ctypes.wintypes.POINT()
+        try:
+            u.GetCursorPos(ctypes.byref(pt))
+            sx, sy = pt.x, pt.y
+            x0, y0, w0, h0 = _win_rect(hwnd)
+            try:
+                dpi = u.GetDpiForWindow(h) or 96
+            except Exception:
+                dpi = 96
+            min_w = max(int(MIN_WIN_W * dpi / 96), 320)
+            min_h = max(int(MIN_WIN_H * dpi / 96), 240)
+            while self._app.running:
+                if not (u.GetAsyncKeyState(0x01) & 0x8000):
+                    break
+                if not u.IsWindow(hwnd):
+                    break
+                u.GetCursorPos(ctypes.byref(pt))
+                dx, dy = pt.x - sx, pt.y - sy
+                nx, ny, nw, nh = _resize_rect(edge, (x0, y0, w0, h0), dx, dy, min_w, min_h)
+                u.SetWindowPos(h, None, nx, ny, nw, nh,
+                               0x0004 | 0x0010)      # NOZORDER | NOACTIVATE
+                time.sleep(0.008)
+        except Exception as e:
+            _log(f"缩放窗口失败: {e}")
+        finally:
+            _RESIZE_STATE["active"] = False
 
     def win_is_max(self):
         try:
@@ -912,19 +1220,32 @@ class Api:
             _log("关闭窗口失败: %s" % e)
 
     def hide_reminder(self):
-        """隐藏桌面提醒浮窗（提醒页内按钮调用）。"""
+        """隐藏桌面提醒浮窗（提醒页内按钮调用），随后显示排队中的下一条。"""
         try:
             if self._app.remind_win:
                 self._app.remind_win.hide()
         except Exception as e:
             _log("隐藏提醒窗失败: %s" % e)
+        try:
+            self._app.reminder_done()
+        except Exception as e:
+            _log("切换到下一条提醒失败: %s" % e)
 
     def resize_reminder(self, height):
-        """调整桌面提醒浮窗高度（展开/收起完成情况输入框时调用，左上角固定）。"""
+        """调整桌面提醒浮窗高度（内容长短变化时由页面量高后调用，左上角固定）。
+
+        页面那边已经按屏幕可用高度做过一次上限收口，这里只做兜底，
+        避免异常值把窗口拉到屏幕外或缩成一条线。
+        """
         try:
             if self._app.remind_win:
                 from webview.window import FixPoint
-                self._app.remind_win.resize(400, int(height), FixPoint.NORTH | FixPoint.WEST)
+                h = max(160, min(int(height), 1400))
+                self._app.remind_win.resize(400, h, FixPoint.NORTH | FixPoint.WEST)
+                # 新提醒：高度调好后马上显示（页面来不及回调时由兜底定时器显示）
+                if getattr(self._app, "_pending_show", False):
+                    self._app._pending_show = False
+                    self._app.remind_win.show()
         except Exception as e:
             _log("调整提醒窗高度失败: %s" % e)
 
@@ -952,6 +1273,63 @@ class Api:
 
     def set_setting(self, key, value):
         s = load_settings(); s[key] = value; save_settings(s)
+
+    # ---- 全局快捷键 ----
+    def get_hotkeys(self):
+        """返回两项快捷键的当前设置与注册状态，供设置页展示。"""
+        s = load_settings()
+        status = self._app.hotkey_status()
+        out = {"platform_ok": sys.platform == "win32"}
+        for action, label in HOTKEY_LABELS.items():
+            saved, _ = normalize_hotkey(s.get("hotkey_" + action) or DEFAULT_HOTKEYS[action])
+            saved = saved or DEFAULT_HOTKEYS[action]
+            st = status.get(action) or {}
+            out[action] = {
+                "label": label,
+                "combo": saved,
+                "default": DEFAULT_HOTKEYS[action],
+                # ok 表示这条设置当前真的注册上了（被别的程序占用时为 False）
+                "ok": bool(st.get("ok", True)),
+                "error": st.get("error", ""),
+            }
+        return out
+
+    def set_hotkey(self, action, combo):
+        """改一项全局快捷键：校验 → 存盘 → 重新注册；注册失败则回滚。"""
+        if action not in DEFAULT_HOTKEYS:
+            return {"ok": False, "error": "未知的快捷键项", "combo": combo}
+        norm, err = normalize_hotkey(combo)
+        if err:
+            return {"ok": False, "error": err, "combo": combo}
+        s = load_settings()
+        other = "toggle" if action == "new" else "new"
+        other_norm, _ = normalize_hotkey(s.get("hotkey_" + other) or DEFAULT_HOTKEYS[other])
+        if norm == (other_norm or DEFAULT_HOTKEYS[other]):
+            return {"ok": False, "error": "与「%s」的快捷键重复" % HOTKEY_LABELS[other],
+                    "combo": norm}
+        prev = s.get("hotkey_" + action) or DEFAULT_HOTKEYS[action]
+        s["hotkey_" + action] = norm
+        save_settings(s)
+        st = self._app.reload_hotkeys().get(action) or {}
+        if st.get("ok"):
+            return {"ok": True, "combo": norm, "error": ""}
+        # 注册不上（被占用/系统保留）：回滚设置并恢复原来的注册，避免设置页显示成功却按不出来
+        s["hotkey_" + action] = prev
+        save_settings(s)
+        self._app.reload_hotkeys()
+        return {"ok": False, "combo": prev,
+                "error": st.get("error") or "该组合可能被其他程序占用"}
+
+    def reset_hotkeys(self):
+        """两项快捷键一起恢复默认。"""
+        s = load_settings()
+        for action, combo in DEFAULT_HOTKEYS.items():
+            s["hotkey_" + action] = combo
+        save_settings(s)
+        st = self._app.reload_hotkeys()
+        bad = [HOTKEY_LABELS[a] for a, v in st.items() if not v.get("ok")]
+        return {"ok": not bad, "hotkeys": self.get_hotkeys(),
+                "error": ("以下快捷键未能注册：" + "、".join(bad)) if bad else ""}
 
     def get_autostart(self):
         return is_autostart()
@@ -1038,18 +1416,80 @@ class Api:
         s = load_settings(); s["auto_backup"] = bool(enabled); save_settings(s)
         return bool(enabled)
 
+    def set_backup_keep(self, days):
+        """设置备份保留时长：7 ~ 180 天，越界自动收敛。返回生效的天数。"""
+        value = clamp_backup_keep_days(days)
+        s = load_settings(); s["backup_keep_days"] = value; save_settings(s)
+        # 改小保留时长后立刻清一次旧文件，用户不用等下一次备份才看到效果
+        backup_dir = self._normalize_dir(s.get("backup_dir", ""))
+        if s.get("auto_backup") and backup_dir and os.path.isdir(backup_dir):
+            self._prune_backups(backup_dir, value)
+        return value
+
     def get_backup_info(self):
-        """返回自动备份状态：是否开启、目录、上次备份时间。"""
+        """返回自动备份状态：是否开启、目录、保留时长、上次备份时间、已有份数。"""
         s = load_settings()
+        keep = clamp_backup_keep_days(s.get("backup_keep_days", s.get("backup_interval_days")))
+        last = parse_backup_stamp(s.get("last_backup"))
+        now = datetime.now()
+        # 固定每小时一份：本小时还没备份过（刚开机 / 刚开启）就马上补，此时不报「下次」时间
+        due = (last is None) or (last.strftime("%Y%m%d_%H") != now.strftime("%Y%m%d_%H"))
+        nxt = None
+        if last and not due:
+            nxt = (last + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+        backup_dir = self._normalize_dir(s.get("backup_dir", ""))
+        files = self._list_backups(backup_dir)
         return {
             "enabled": bool(s.get("auto_backup", False)),
-            "dir": self._normalize_dir(s.get("backup_dir", "")),
-            "last": s.get("last_backup", ""),
+            "dir": backup_dir,
+            "last": last.strftime("%Y-%m-%d %H:%M") if last else "",
+            "keep": keep,
+            "due": due,
+            "next": nxt.strftime("%Y-%m-%d %H:%M") if nxt else "",
+            "count": len(files),
+            "oldest": files[0][0].strftime("%Y-%m-%d %H:%M") if files else "",
+            "keep_min": BACKUP_KEEP_MIN,
+            "keep_max": BACKUP_KEEP_MAX,
         }
 
+    @staticmethod
+    def _list_backups(backup_dir):
+        """列出目录里的自动备份文件，按时间升序返回 [(时间, 路径), ...]。"""
+        out = []
+        if not backup_dir or not os.path.isdir(backup_dir):
+            return out
+        try:
+            for name in os.listdir(backup_dir):
+                ts = backup_file_time(name)
+                if ts:
+                    out.append((ts, os.path.join(backup_dir, name)))
+        except OSError as e:
+            _log(f"读取备份目录失败：{e}")
+        out.sort(key=lambda it: it[0])
+        return out
+
+    def _prune_backups(self, backup_dir, keep_days):
+        """删除超过保留时长的自动备份，返回删除数量。
+        只动文件名匹配 RemindMe备份_YYYYMMDD_HHMM.db 的文件，用户自己放进去的
+        其它文件（包括手动备份改名后的）一律不碰。"""
+        cutoff = datetime.now() - timedelta(days=keep_days)
+        removed = 0
+        for ts, path in self._list_backups(backup_dir):
+            if ts >= cutoff:
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError as e:
+                _log(f"删除过期备份失败 {path}: {e}")
+        if removed:
+            _log(f"已清理 {removed} 份超过 {keep_days} 天的备份")
+        return removed
+
     def auto_backup_tick(self):
-        """整点自动备份：由定时线程每小时调用一次。
-        仅当开启且目录有效时执行；同一小时只备份一次。"""
+        """每小时备份一次：由定时线程每 60 秒调用。
+        同一小时只备一份（按 last_backup 的小时判断）；没成功时同一小时不再重试，
+        避免目录不可写时每 60 秒刷日志。备份完成后按保留时长清理旧文件。"""
         s = load_settings()
         if not s.get("auto_backup"):
             return
@@ -1061,15 +1501,23 @@ class Api:
         if s.get("backup_dir") != backup_dir:
             s["backup_dir"] = backup_dir
             save_settings(s)
-        stamp = datetime.now().strftime("%Y%m%d_%H")
-        if s.get("last_backup") == stamp:
-            return  # 本小时已备份
+        now = datetime.now()
+        hour_stamp = now.strftime("%Y%m%d_%H")
+        last = parse_backup_stamp(s.get("last_backup"))
+        if last and last.strftime("%Y%m%d_%H") == hour_stamp:
+            return  # 本小时已经备份过
+        if s.get("backup_last_try") == hour_stamp:
+            return  # 本小时已尝试过（失败时不要每分钟重试）
+        s["backup_last_try"] = hour_stamp
+        save_settings(s)
+        keep = clamp_backup_keep_days(s.get("backup_keep_days", s.get("backup_interval_days")))
         try:
-            path = os.path.join(backup_dir, f"RemindMe备份_{datetime.now():%Y%m%d_%H%M}.db")
+            path = os.path.join(backup_dir, f"RemindMe备份_{now:%Y%m%d_%H%M}.db")
             shutil.copy2(DB_PATH, path)
-            s["last_backup"] = stamp
+            s["last_backup"] = now.strftime("%Y-%m-%d %H:%M")
             save_settings(s)
             _log(f"自动备份成功：{path}")
+            self._prune_backups(backup_dir, keep)
         except Exception as e:
             _log(f"自动备份失败：{e}")
 
@@ -1169,7 +1617,18 @@ class App:
         self.tray = None
         self.running = True
         self._hotkey_thread_id = None
-        self._backup_checked_on_start = True
+        # 最近一次注册结果：{action: {"combo":..., "ok":bool, "error":str}}
+        self._hotkey_status = {}
+        self._hotkey_done = threading.Event()
+        self._hotkey_lock = threading.Lock()
+        # 提醒浮窗一次只显示一条：多条同时到期时排队，用户处理完再显示下一条，
+        # 否则后一条会把前一条覆盖掉，等于静默丢了提醒。
+        self._reminder_queue = []
+        self._reminder_lock = threading.Lock()
+        self._reminder_showing = False
+        self._reminder_shown_at = 0.0
+        # 新提醒先让页面量好高度（resize_reminder）再显示窗口，避免先弹出 300px 再跳高
+        self._pending_show = False
 
     def make_icon(self):
         # 托盘图标直接复用 exe 的 icon.ico，保证两者始终一致；读取失败再降级为代码绘制。
@@ -1185,43 +1644,96 @@ class App:
             return draw_bell_icon(64)
 
     def setup_hotkeys(self):
-        """注册全局热键：Ctrl+Alt+N 新建待办，Ctrl+Alt+R 显示/隐藏窗口。
-        Windows 要求 RegisterHotKey 与 GetMessage 在同一线程，故独立线程持有消息队列。
+        """注册全局热键（默认 Ctrl+Alt+N 新建待办、Ctrl+Alt+R 显示/隐藏窗口，可在设置里改）。
+        Windows 要求 RegisterHotKey 与 GetMessage 在同一线程，故独立线程持有消息队列；
+        改快捷键时由 _reload_hotkeys() 往该线程 PostThreadMessage(WM_APP+1) 触发重新注册。
         热键不可用时（被占用/非 Windows）静默降级，不影响主程序。"""
         if sys.platform != 'win32':
             return
+        WM_HOTKEY, WM_RELOAD = 0x0312, 0x8000 + 1   # WM_RELOAD = WM_APP + 1
+
         def loop():
             try:
                 user32 = ctypes.windll.user32
                 kernel32 = ctypes.windll.kernel32
-                self._hotkey_thread_id = kernel32.GetCurrentThreadId()
-                MOD_CONTROL, MOD_ALT = 0x0002, 0x0001
-                VK_N, VK_R = 0x4E, 0x52
-                WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
-                ok_n = user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT, VK_N)
-                ok_r = user32.RegisterHotKey(None, 2, MOD_CONTROL | MOD_ALT, VK_R)
-                _log(f"全局热键注册 new={ok_n} toggle={ok_r}")
                 from ctypes import wintypes
+                self._hotkey_thread_id = kernel32.GetCurrentThreadId()
+                registered = {}   # hotkey id -> action
+                status = {}
+
+                def apply():
+                    """按 settings.json 重新注册全部热键，并把结果写进 _hotkey_status。"""
+                    for hid in list(registered):
+                        user32.UnregisterHotKey(None, hid)
+                    registered.clear()
+                    s = load_settings()
+                    for hid, action in ((1, "new"), (2, "toggle")):
+                        combo = s.get("hotkey_" + action) or DEFAULT_HOTKEYS[action]
+                        norm, err = normalize_hotkey(combo)
+                        if err:
+                            norm = DEFAULT_HOTKEYS[action]
+                            err = ""
+                        mods, vk = hotkey_mods_vk(norm)
+                        ok = bool(user32.RegisterHotKey(None, hid, mods | _MOD_NOREPEAT, vk))
+                        if ok:
+                            registered[hid] = action
+                        status[action] = {
+                            "combo": norm, "ok": ok,
+                            "error": "" if ok else "该组合已被其他程序占用，或系统不允许",
+                        }
+                    with self._hotkey_lock:
+                        self._hotkey_status = status
+                    self._hotkey_done.set()
+                    _log("全局热键注册：%s" % {
+                        a: (v["combo"], "ok" if v["ok"] else "fail") for a, v in status.items()})
+
+                apply()
                 msg = wintypes.MSG()
                 while self.running:
                     ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                     if ret in (0, -1):
                         break
-                    if msg.message == WM_HOTKEY:
-                        if msg.wParam == 1:
+                    if msg.message == WM_RELOAD:
+                        apply()
+                    elif msg.message == WM_HOTKEY:
+                        action = registered.get(int(msg.wParam))
+                        if action == "new":
                             self._tray_new()
-                        elif msg.wParam == 2:
+                        elif action == "toggle":
                             self._toggle_window()
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
-                if ok_n:
-                    user32.UnregisterHotKey(None, 1)
-                if ok_r:
-                    user32.UnregisterHotKey(None, 2)
+                for hid in list(registered):
+                    user32.UnregisterHotKey(None, hid)
             except Exception as e:
                 _log(f"全局热键线程异常（已忽略）: {e}")
 
         threading.Thread(target=loop, daemon=True).start()
+
+    def reload_hotkeys(self, timeout=1.5):
+        """让热键线程按最新设置重新注册，并返回 {action: {combo, ok, error}}。
+
+        线程不可用时返回带错误说明的结构，调用方据此提示用户而不是假成功。
+        """
+        tid = self._hotkey_thread_id
+        if not tid:
+            return {a: {"combo": DEFAULT_HOTKEYS[a], "ok": False,
+                        "error": "全局热键线程未运行"} for a in DEFAULT_HOTKEYS}
+        self._hotkey_done.clear()
+        try:
+            ctypes.windll.user32.PostThreadMessageW(tid, 0x8000 + 1, 0, 0)
+        except Exception as e:
+            _log(f"触发热键重载失败: {e}")
+            return {a: {"combo": DEFAULT_HOTKEYS[a], "ok": False,
+                        "error": "无法重新注册快捷键"} for a in DEFAULT_HOTKEYS}
+        self._hotkey_done.wait(timeout)
+        with self._hotkey_lock:
+            return dict(self._hotkey_status)
+
+    def hotkey_status(self):
+        """当前生效的快捷键（不等线程，直接读上次注册结果）。"""
+        with self._hotkey_lock:
+            return dict(self._hotkey_status)
 
     def _toggle_window(self, *_):
         if not self.window:
@@ -1291,36 +1803,86 @@ class App:
     def reminder_loop(self):
         while self.running:
             try:
+                # 先给「开始日期已过、还没开始」的待办补每日催办，再一起取到期提醒
+                self.db.ensure_nags()
                 due = self.db.due_reminders()
                 for p in due:
-                    self.db.mark_triggered(p["rid"])
+                    if p["rkind"] == "nag":
+                        # 催办不消耗掉，只是推到明天同一时刻
+                        self.db.advance_nag(p["rid"])
+                    else:
+                        self.db.mark_triggered(p["rid"])
                     self.notify("待办提醒", p["title"])
-                    payload = json.dumps(p, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
-                    # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到
-                    if self.remind_win:
-                        try:
-                            self.remind_win.evaluate_js(f"showReminder({payload})")
-                            self.remind_win.show()
-                        except Exception as e:
-                            _log(f"桌面提醒窗显示失败，回退主窗口：{e}")
-                            if self.window:
-                                self.window.evaluate_js(f"showReminder({payload})")
-                    elif self.window:
-                        self.window.evaluate_js(f"showReminder({payload})")
+                    self.enqueue_reminder(p)
             except Exception:
                 pass
             time.sleep(10)
 
+    def enqueue_reminder(self, p):
+        with self._reminder_lock:
+            self._reminder_queue.append(p)
+        self.show_next_reminder()
+
+    def show_next_reminder(self):
+        """显示队列里的下一条提醒；当前窗口仍开着时先不动。
+
+        最后一条弹出超过 10 分钟仍未处理，视为被用户忽略，直接换下一条，
+        避免一条忘关的弹窗把后续所有提醒都堵死。
+        """
+        with self._reminder_lock:
+            if not self._reminder_queue:
+                return
+            if self._reminder_showing and time.time() - self._reminder_shown_at < 600:
+                return
+            p = self._reminder_queue.pop(0)
+            self._reminder_showing = True
+            self._reminder_shown_at = time.time()
+        payload = json.dumps(p, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
+        # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到
+        try:
+            if self.remind_win:
+                try:
+                    # 先渲染并量高：页面量完会回调 resize_reminder，由它把窗口调到合适高度再显示，
+                    # 避免先弹出固定 300px 再跳一下；页面异常没回调时，0.5 秒后兜底显示。
+                    self._pending_show = True
+                    self.remind_win.evaluate_js(f"showReminder({payload})")
+                    t = threading.Timer(0.5, self._show_reminder_fallback)
+                    t.daemon = True
+                    t.start()
+                except Exception as e:
+                    self._pending_show = False
+                    _log(f"桌面提醒窗显示失败，回退主窗口：{e}")
+                    if self.window:
+                        self.window.evaluate_js(f"showReminder({payload})")
+            elif self.window:
+                self.window.evaluate_js(f"showReminder({payload})")
+        except Exception:
+            pass
+
+    def _show_reminder_fallback(self):
+        """页面没回调 resize_reminder 时的兜底：先把窗口显示出来，别让提醒卡住不弹。"""
+        if not getattr(self, "_pending_show", False):
+            return
+        self._pending_show = False
+        try:
+            if self.remind_win:
+                self.remind_win.show()
+        except Exception as e:
+            _log(f"兜底显示提醒窗失败：{e}")
+
+    def reminder_done(self):
+        """提醒浮窗已隐藏：释放占位，继续显示下一条。"""
+        with self._reminder_lock:
+            self._reminder_showing = False
+        self.show_next_reminder()
+
     def auto_backup_loop(self):
-        """启动时先补检查一次，之后每 60 秒检查，整点附近触发自动备份。
-        auto_backup_tick 内部按小时戳去重，同一小时不会重复备份。"""
+        """每 60 秒调用一次 auto_backup_tick：本小时还没备份过就备一份。
+        启动时会立刻检查一次，所以关着程序的这些小时，一开机就补上。"""
         api = Api(self)
         while self.running:
             try:
-                # 启动时/整点后 5 分钟内执行；tick 内部按小时去重
-                if self._backup_checked_on_start or datetime.now().minute < 5:
-                    api.auto_backup_tick()
-                    self._backup_checked_on_start = False
+                api.auto_backup_tick()
             except Exception as e:
                 _log(f"自动备份循环异常：{e}")
             time.sleep(60)
@@ -1328,6 +1890,47 @@ class App:
 # ---------------- 自绘标题栏辅助 ----------------
 # 主窗口改为 frameless，标题栏由网页绘制（固定 36px），避免 Windows 原生标题栏
 # 在最大化时高度变化、以及 hook 拉高客户区导致的系统边框色带问题。
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong),
+                ("rcMonitor", ctypes.wintypes.RECT),
+                ("rcWork", ctypes.wintypes.RECT),
+                ("dwFlags", ctypes.c_ulong)]
+
+
+def apply_default_window_size(window=None):
+    """把主窗口精确摆成「屏幕工作区的一半」并居中。
+
+    create_window 的 width/height 会经过 WinForms 的 DPI 换算，实测比请求值小一截
+    （150% 缩放下宽少 22、高少 56 物理像素），所以窗口一显示就按物理像素再摆一次。
+    用窗口所在那块屏的工作区，多显示器、任务栏换边都不会压到任务栏。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = _window_hwnd(window) if window is not None else _hwnd_by_title()
+        if not hwnd:
+            return
+        u = ctypes.windll.user32
+        h = ctypes.c_void_p(hwnd)
+        u.MonitorFromWindow.restype = ctypes.c_void_p
+        u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        mon = u.MonitorFromWindow(h, 2)  # MONITOR_DEFAULTTONEAREST
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(mi)
+        if not u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+            return
+        wa = mi.rcWork
+        aw, ah = wa.right - wa.left, wa.bottom - wa.top
+        w, hh = aw // 2, ah // 2
+        x = wa.left + (aw - w) // 2
+        y = wa.top + (ah - hh) // 2
+        u.SetWindowPos(h, None, x, y, w, hh, 0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
+        _log(f"默认窗口尺寸：工作区 {aw}x{ah} → 窗口 {w}x{hh} @({x},{y})")
+    except Exception as e:
+        _log(f"设置默认窗口尺寸失败：{e}")
+
+
 def prepare_frameless(window):
     """关闭 Mica 材质，保证自绘标题栏与侧边栏颜色一致；非 Windows 静默跳过。"""
     if sys.platform != "win32":
@@ -1349,6 +1952,8 @@ def prepare_frameless(window):
         dwm.DwmSetWindowAttribute(h, 38, ctypes.byref(none), ctypes.sizeof(none))
     except Exception as e:
         _log(f"关闭 Mica 失败：{e}")
+    # 主窗口是普通窗口，创建时可能被系统临时放到置顶层，先退回来
+    clear_topmost(hwnd, "启动")
 
 
 def _window_hwnd(window):
@@ -1411,6 +2016,103 @@ def _win_rect(hwnd):
     return (r.left, r.top, r.right - r.left, r.bottom - r.top)
 
 
+WS_EX_TOPMOST = 0x00000008
+_GWL_EXSTYLE = -20
+
+
+def clear_topmost(hwnd, why=""):
+    """主窗口必须是普通窗口：一旦处在置顶层就立刻退回，返回是否真的清过。
+
+    只有置顶窗口才会压在其他软件上面，所以「点了别的软件还挡着它」只可能来自
+    WS_EX_TOPMOST。系统、安装包、某些窗口管理工具（PowerToys 的置顶热键等）
+    都可能把它塞进置顶层；这里做成幂等清理，顺手记一行日志，便于回头看是谁干的。
+    提醒浮窗不走这里——它本来就该置顶。
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        u = ctypes.windll.user32
+        u.GetWindowLongW.restype = ctypes.c_long
+        u.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        ex = u.GetWindowLongW(ctypes.c_void_p(hwnd), _GWL_EXSTYLE)
+        if not (ex & WS_EX_TOPMOST):
+            return False
+        u.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.wintypes.HWND(-2),  # HWND_NOTOPMOST
+                       0, 0, 0, 0,
+                       0x0001 | 0x0002 | 0x0010)  # NOSIZE | NOMOVE | NOACTIVATE
+        _log(f"清除主窗口置顶（{why or '未说明'}）")
+        return True
+    except Exception as e:
+        _log(f"清除置顶失败：{e}")
+        return False
+
+
+def _resize_rect(edge, rect, dx, dy, min_w, min_h):
+    """四角缩放：按位移算出新的 (x, y, w, h)，对面那条边固定不动。
+
+    edge 取 nw/ne/sw/se；缩到最小时不再继续变小，窗口也不会「缩到反向」。
+    """
+    x0, y0, w0, h0 = rect
+    nx, ny, nw, nh = x0, y0, w0, h0
+    if "w" in edge:                       # 左边拖：右边缘固定
+        nw = max(w0 - dx, min_w)
+        nx = x0 + (w0 - nw)
+    else:                                 # 右边拖：左边缘固定
+        nw = max(w0 + dx, min_w)
+    if "n" in edge:                       # 上边拖：下边缘固定
+        nh = max(h0 - dy, min_h)
+        ny = y0 + (h0 - nh)
+    else:                                 # 下边拖：上边缘固定
+        nh = max(h0 + dy, min_h)
+    return (nx, ny, nw, nh)
+
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.wintypes.DWORD),
+                ("flags", ctypes.wintypes.DWORD),
+                ("hwndActive", ctypes.wintypes.HWND),
+                ("hwndFocus", ctypes.wintypes.HWND),
+                ("hwndCapture", ctypes.wintypes.HWND),
+                ("hwndMenuOwner", ctypes.wintypes.HWND),
+                ("hwndMoveSize", ctypes.wintypes.HWND),
+                ("hwndCaret", ctypes.wintypes.HWND),
+                ("rcCaret", ctypes.wintypes.RECT)]
+
+GUI_INMOVESIZE = 0x0002
+
+
+def _in_move_size_loop(hwnd=None):
+    """当前是否正被用户拖动/缩放（系统的移动-缩放模态循环里）。
+
+    拖动中窗口位置每帧都在变，这时如果后台监听还去 SetWindowPos 摆正，
+    两边就会互相抢，肉眼看到的就是整屏连续闪烁，所以必须先让路。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        info = _GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(info)
+        # 传 0 取前台线程的 GUI 状态；拖动时 hwndMoveSize 指向正在移动的窗口
+        if not ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(info)):
+            return False
+        if not (info.flags & GUI_INMOVESIZE):
+            return False
+        if hwnd and info.hwndMoveSize:
+            return int(info.hwndMoveSize) == int(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def _rect_close(a, b, tol=2):
+    """矩形比较（容差 2px）：DWM 在最大化时偶尔会报 1px 的误差，
+    用严格相等判断会每秒都认为「没对齐」，于是反复摆正、整屏闪。"""
+    if not a or not b:
+        return False
+    return all(abs(int(x) - int(y)) <= tol for x, y in zip(a, b))
+
+
 def apply_maximized_bounds(window):
     """把“最大化”范围限制在当前显示器的工作区（WorkingArea）。
 
@@ -1444,6 +2146,7 @@ def fit_maximized_hwnd(hwnd):
     任务栏换边、改分辨率、换显示器后，Windows 不会重新询问 WinForms 缓存下来的
     MaximizedBounds，已最大化的窗口会停在旧矩形上（盖住任务栏或底部留白）。
     这里先把窗口直接摆正（无闪烁）；摆不动时兜底做一次还原 + 重新最大化。
+    用户正在拖动/缩放窗口时直接跳过，否则会和拖动循环抢位置，表现为整屏闪烁。
     """
     if sys.platform != "win32" or not hwnd:
         return False
@@ -1455,15 +2158,21 @@ def fit_maximized_hwnd(hwnd):
         rect = _monitor_work_area(hwnd)
         if not rect or not u.IsZoomed(h):
             return False
-        if _win_rect(hwnd) == rect:
+        cur = _win_rect(hwnd)
+        if _rect_close(cur, rect):
             return True
+        if _in_move_size_loop(hwnd):
+            return False  # 正在拖动：别插手，等松手后下一轮再对齐
         u.SetWindowPos(h, None, rect[0], rect[1], rect[2], rect[3],
                        0x0004 | 0x0010)  # SWP_NOZORDER | SWP_NOACTIVATE
         time.sleep(0.15)
-        if _win_rect(hwnd) != rect:
+        cur = _win_rect(hwnd)
+        # 偏差超过 8px 才用「还原 + 重新最大化」这种会闪的兜底手段
+        if not _rect_close(cur, rect, tol=8):
             u.ShowWindow(h, 9)  # SW_RESTORE
             u.ShowWindow(h, 3)  # SW_MAXIMIZE
-        ok = _win_rect(hwnd) == rect
+            cur = _win_rect(hwnd)
+        ok = _rect_close(cur, rect)
         _log("最大化窗口跟到工作区 %d,%d %dx%d：%s" % (rect + ("已对齐" if ok else "仍不匹配",)))
         return ok
     except Exception as e:
@@ -1482,6 +2191,13 @@ def fit_maximized_window(window):
 
 
 _WORK_AREA_WATCHING = False
+# 标题栏拖动是否正在进行（拖动中后台工作区监听要让路，不能去摆正窗口）
+_DRAG_STATE = {"active": False}
+# 四角缩放是否正在进行（和拖动一样是独占的鼠标操作）
+_RESIZE_STATE = {"active": False}
+# 窗口最小尺寸（逻辑像素，与 create_window 的 min_size 一致）。
+# 只是兜底默认值，main() 启动时会按「屏幕工作区的 1/4」重算并覆盖。
+MIN_WIN_W, MIN_WIN_H = 900, 600
 
 
 def start_work_area_watcher(window, interval=0.25):
@@ -1501,12 +2217,15 @@ def start_work_area_watcher(window, interval=0.25):
         u.IsIconic.restype = ctypes.c_int
         last_area = None
         failed_area = None  # 已经试过但没摆正的目标，避免每秒重复折腾
+        mismatch = 0        # 连续几次发现没对齐：要连续 2 次才动手，避开拖动中的瞬时位置
         while True:
             time.sleep(interval)
             try:
                 hwnd = _hwnd_by_title()
                 if not hwnd:
                     continue
+                # 主窗口不许置顶：切到别的软件时它必须让到后面去
+                clear_topmost(hwnd, "工作区监听")
                 # 隐藏到托盘 / 最小化时不处理，回来时由 shown、win_toggle_max 重算
                 if not u.IsWindowVisible(ctypes.c_void_p(hwnd)):
                     continue
@@ -1520,15 +2239,27 @@ def start_work_area_watcher(window, interval=0.25):
                         _log("工作区变化：%s -> %s" % (last_area, area))
                     last_area = area
                     failed_area = None
+                    mismatch = 0
                 if failed_area == area:
                     continue
                 if not u.IsZoomed(ctypes.c_void_p(hwnd)):
+                    mismatch = 0
                     continue  # 非最大化状态，下次最大化时按新工作区算
-                if _win_rect(hwnd) == area:
+                # 用户正在拖动 / 缩放：位置每帧都在变，绝不能插手，否则两边抢位置会闪屏
+                if _DRAG_STATE.get("active") or _in_move_size_loop(hwnd):
+                    mismatch = 0
                     continue
+                if _rect_close(_win_rect(hwnd), area):
+                    mismatch = 0
+                    continue
+                mismatch += 1
+                if mismatch < 2:
+                    continue  # 先观察一轮，可能是最大化动画还没结束
                 if not fit_maximized_hwnd(hwnd):
                     failed_area = area
                     _log("窗口未跟到工作区 %s，稍后随下次最大化重算" % (area,))
+            except Exception as e:
+                _log(f"工作区监听异常：{e}")
             except Exception as e:
                 _log(f"工作区监听异常：{e}")
 
@@ -1536,20 +2267,31 @@ def start_work_area_watcher(window, interval=0.25):
 
 
 def main():
+    global MIN_WIN_W, MIN_WIN_H
     setup_logging()
     instance_lock = acquire_instance_lock()
     if not instance_lock:
         return
     _log("单实例锁已获取")
 
+    # 打开时窗口 = 屏幕工作区的一半；四角缩放的最小尺寸 = 工作区的四分之一。
+    # 这里量到的还是 DPI 未感知的逻辑像素（pywebview 要到 start() 才 SetProcessDPIAware），
+    # 而 create_window 的 width/height/min_size 也按逻辑像素处理，两者单位一致。
+    _, _, wa_w, wa_h = work_area()
+    win_w, win_h = max(wa_w // 2, 480), max(wa_h // 2, 360)
+    MIN_WIN_W, MIN_WIN_H = max(wa_w // 4, 360), max(wa_h // 4, 280)
+    _log(f"工作区 {wa_w}x{wa_h}，默认窗口 {win_w}x{win_h}，最小尺寸 {MIN_WIN_W}x{MIN_WIN_H}")
+
     app = App()
     api = Api(app)
     html = res_path(os.path.join("web", "index.html"))
     app.window = webview.create_window(
         APP_NAME, html, js_api=api,
-        width=1200, height=760, min_size=(900, 600),
+        width=win_w, height=win_h, min_size=(MIN_WIN_W, MIN_WIN_H),
         background_color="#F3F3F3", text_select=False,
         frameless=True, easy_drag=False)
+    # 打开时的尺寸：屏幕工作区的一半并居中（必须在窗口显示后按物理像素摆，见函数内说明）
+    app.window.events.shown += apply_default_window_size
     # 自绘标题栏：窗口显示后关闭 Mica，保证标题栏与侧边栏颜色一致。
     app.window.events.shown += prepare_frameless
     # 无边框窗口最大化默认铺满整屏会盖住任务栏，这里限制到显示器工作区
