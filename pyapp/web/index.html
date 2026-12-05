@@ -517,7 +517,12 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
   padding:0 2px; text-align:center; font-size:12.5px;
 }
 .time-row input[type=time] { padding:0 1px 0 4px; font-size:12.5px; }
-.time-row .arrow { color:var(--text3); font-size:12px; line-height:1; text-align:center; }
+/* 箭头用 SVG 而不是字符「→」：字符的墨迹在行盒里整体偏上，靠 line-height 调不精确 */
+.time-row .arrow {
+  display:flex; align-items:center; justify-content:center; height:36px;
+  color:var(--text3);
+}
+.time-row .arrow svg { display:block; }
 .dialog-edit .dialog-actions { margin-top:18px; gap:8px; }
 /* 两个按钮等宽：只靠 min-width 时，保存字重更粗会宽出几像素 */
 .dialog-edit .dialog-actions .btn { width:92px; padding:10px 0; text-align:center; }
@@ -777,7 +782,7 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
       <div class="time-row">
         <button type="button" class="date-pick placeholder" id="fStartDate" onclick="openCalendar('start', this)">选择日期</button>
         <input type="time" id="fStartTime" value="09:00">
-        <span class="arrow">→</span>
+        <span class="arrow" aria-hidden="true"><svg viewBox="0 0 12 10" width="11" height="10"><path d="M1.2 5h8.3M6.6 1.9 9.7 5 6.6 8.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
         <button type="button" class="date-pick" id="fEndDate" onclick="openCalendar('end', this)">选择日期</button>
         <input type="time" id="fEndTime" value="10:00">
       </div>
