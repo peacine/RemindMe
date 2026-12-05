@@ -485,6 +485,35 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .rc-sep { color:var(--text3); font-size:12px; flex:none; }
 .rc-tip { font-size:11px; color:var(--text3); margin-top:6px; }
 
+/* 新建/编辑待办：紧凑版式。字段顺序固定为 标题 → 备注 → 重复/提醒 → 时间，
+   重复必须排在时间之上：选了重复就隐藏「时间」行、显示重复配置（renderRepeatConfig 控制）。 */
+.dialog-edit { padding:22px 24px 20px; }
+.dialog-edit h2 { font-size:18px; margin-bottom:14px; }
+.dialog-edit .field { margin-bottom:12px; }
+.dialog-edit .field label { font-size:12px; margin-bottom:5px; }
+.dialog-edit .field input[type=text], .dialog-edit .field textarea,
+.dialog-edit .field select, .dialog-edit .date-pick {
+  padding-top:8px; padding-bottom:8px; font-size:13px;
+}
+.dialog-edit .field textarea { height:58px; }
+.dialog-edit .repeat-config { margin-top:0; margin-bottom:12px; }
+.field-row2 { display:flex; gap:12px; }
+.field-row2 > div { flex:1; min-width:0; }
+/* 时间行用固定网格，不用 flex：type=time 的固有最小宽度会把整行撑出弹窗 */
+.time-row {
+  display:grid; grid-template-columns:minmax(0,1fr) 82px 12px minmax(0,1fr) 82px;
+  gap:6px; align-items:center;
+}
+.time-row > * { min-width:0; width:100%; }
+.time-row .date-pick {
+  padding-left:2px; padding-right:2px; text-align:center; font-size:12.5px;
+}
+.time-row input[type=time] { padding-left:4px; padding-right:1px; font-size:12.5px; }
+.time-row .arrow { color:var(--text3); font-size:12px; line-height:1; text-align:center; }
+.dialog-edit .dialog-actions { margin-top:18px; gap:8px; }
+/* 两个按钮等宽：只靠 min-width 时，保存字重更粗会宽出几像素 */
+.dialog-edit .dialog-actions .btn { width:92px; padding:10px 0; text-align:center; }
+
 /* 日历浮层（仿 Windows 日历） */
 .cal-pop {
   position:fixed; z-index:120; width:282px; display:none; padding:12px;
@@ -702,7 +731,7 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 
 <!-- 待办编辑弹窗 -->
 <div class="overlay" id="editOverlay">
-  <div class="dialog">
+  <div class="dialog dialog-edit">
     <h2 id="editTitle">新建待办</h2>
     <div class="field">
       <label>标题 *</label>
@@ -712,42 +741,38 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
       <label>备注</label>
       <textarea id="fNotes" placeholder="补充说明（可选）"></textarea>
     </div>
-    <div class="field">
-      <label>重复</label>
-      <select id="fRepeat" onchange="renderRepeatConfig()">
-        <option value="none">不重复</option>
-        <option value="daily">每天</option>
-        <option value="weekly">每周</option>
-        <option value="monthly">每月</option>
-      </select>
-      <div id="repeatConfig" class="repeat-config"></div>
-    </div>
-    <div id="timeFields">
-    <div class="field">
-      <label>开始时间（可选）</label>
-      <div class="row">
-        <button type="button" class="date-pick placeholder" id="fStartDate" onclick="openCalendar('start', this)">选择日期</button>
-        <input type="time" id="fStartTime" value="09:00">
+    <div class="field field-row2">
+      <div>
+        <label>重复</label>
+        <select id="fRepeat" onchange="renderRepeatConfig()">
+          <option value="none">不重复</option>
+          <option value="daily">每天</option>
+          <option value="weekly">每周</option>
+          <option value="monthly">每月</option>
+        </select>
+      </div>
+      <div>
+        <label>提前提醒</label>
+        <select id="fBefore">
+          <option value="0">准点（0 分钟）</option>
+          <option value="5">提前 5 分钟</option>
+          <option value="10">提前 10 分钟</option>
+          <option value="15">提前 15 分钟</option>
+          <option value="30">提前 30 分钟</option>
+          <option value="60">提前 60 分钟</option>
+        </select>
       </div>
     </div>
-    <div class="field">
-      <label>结束时间（到期，精确到分钟）</label>
-      <div class="row">
+    <div id="repeatConfig" class="repeat-config"></div>
+    <div id="timeFields" class="field">
+      <label>时间（开始 → 结束）</label>
+      <div class="time-row">
+        <button type="button" class="date-pick placeholder" id="fStartDate" onclick="openCalendar('start', this)">选择日期</button>
+        <input type="time" id="fStartTime" value="09:00">
+        <span class="arrow">→</span>
         <button type="button" class="date-pick" id="fEndDate" onclick="openCalendar('end', this)">选择日期</button>
         <input type="time" id="fEndTime" value="10:00">
       </div>
-    </div>
-    </div>
-    <div class="field">
-      <label>提前提醒</label>
-      <select id="fBefore">
-        <option value="0">准点提醒（0 分钟）</option>
-        <option value="5">提前 5 分钟</option>
-        <option value="10">提前 10 分钟</option>
-        <option value="15">提前 15 分钟</option>
-        <option value="30">提前 30 分钟</option>
-        <option value="60">提前 60 分钟</option>
-      </select>
     </div>
     <div class="err" id="editErr"></div>
     <div class="dialog-actions">
