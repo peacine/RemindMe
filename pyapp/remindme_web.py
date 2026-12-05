@@ -347,6 +347,21 @@ class Database:
             rcols = {row[1] for row in c.execute("PRAGMA table_info(reminders)")}
             if "kind" not in rcols:
                 c.execute("ALTER TABLE reminders ADD COLUMN kind TEXT DEFAULT 'due'")
+            # 清理历史重复：同一条重复待办只允许一份未完成项（同标题+规则+配置+结束时间）。
+            # 旧版 complete 没有幂等保护，连点多下就会多生成一条，之后每天只消化一条、越积越多。
+            if "repeat_rule" in cols:
+                dups = c.execute("""SELECT t.id FROM todos t
+                    WHERE t.is_archived=0 AND t.status=0 AND COALESCE(t.repeat_rule,'none')<>'none'
+                      AND EXISTS (SELECT 1 FROM todos o
+                          WHERE o.id<t.id AND o.is_archived=0 AND o.status=0
+                            AND o.repeat_rule=t.repeat_rule AND o.title=t.title
+                            AND COALESCE(o.repeat_config,'')=COALESCE(t.repeat_config,'')
+                            AND COALESCE(o.due_at,'')=COALESCE(t.due_at,''))""").fetchall()
+                for r in dups:
+                    c.execute("DELETE FROM reminders WHERE todo_id=?", (r["id"],))
+                    c.execute("DELETE FROM todos WHERE id=?", (r["id"],))
+                if dups:
+                    _log("清理重复待办 %d 条（同标题/规则/结束时间只保留一条）" % len(dups))
 
     def conn(self):
         c = sqlite3.connect(self.path, check_same_thread=False)
@@ -688,6 +703,10 @@ class Database:
             if not row:
                 return
             t = dict(row)
+            # 幂等保护：已归档/已完成的事项再次调用 complete（连点、弹窗与列表同时触发）
+            # 直接用 return，绝不能再生成一条下一条重复待办，否则重复项会成倍堆积
+            if t.get("is_archived") or (t.get("status") or 0) == 1:
+                return
             c.execute("UPDATE todos SET status=1,completed_at=?,is_archived=1,complete_notes=?,in_progress=0 WHERE id=?",
                       (now, notes or "", tid))
             c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND is_triggered=0", (tid,))
@@ -709,6 +728,15 @@ class Database:
                     if t.get("start_at") and t.get("due_at"):
                         next_start = next_due - (self._dt(t["due_at"]) - self._dt(t["start_at"]))
                 if next_due:
+                    # 同一条重复待办的下一条只允许存在一份：若已有「同标题+同规则+同配置+
+                    # 同结束时间」的未完成项，就不再插入，避免历史重复数据继续翻倍
+                    dup = c.execute("""SELECT id FROM todos
+                        WHERE is_archived=0 AND status=0 AND title=? AND repeat_rule=?
+                          AND COALESCE(repeat_config,'')=? AND due_at=?""",
+                        (t["title"], rule, cfg_raw, self._ts(next_due))).fetchone()
+                    if dup:
+                        _log("重复待办已存在下一条(id=%s)，跳过创建：%s" % (dup["id"], t["title"]))
+                        return
                     row2 = c.execute("SELECT MIN(sort_order) m FROM todos").fetchone()
                     first = (row2["m"] if row2 and row2["m"] is not None else 0) - 1
                     cur = c.execute("""INSERT INTO todos
