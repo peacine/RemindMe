@@ -1071,8 +1071,12 @@ $('archiveNoteOk').addEventListener('click', async () => {
 // ---------- 编辑弹窗 ----------
 // ---------- 重复配置动态表单 ----------
 const WEEKDAYS = ['周一','周二','周三','周四','周五','周六','周日'];
-function weekdayOptions(sel) {
-  return WEEKDAYS.map((w,i) => `<option value="${i}" ${i===sel?'selected':''}>${w}</option>`).join('');
+// 周几下拉：用与设置页同一套自绘组件（原生 select 的展开列表是系统弹层，样式改不了）
+function weekdaySelectHtml(id, sel) {
+  return winSelectHtml(id, {
+    value: String(sel),
+    options: WEEKDAYS.map((w, i) => ({ value: String(i), label: w }))
+  });
 }
 function parseRepeatCfg(t) {
   if (!t || !t.repeat_config) return {};
@@ -1083,7 +1087,7 @@ window.renderRepeatConfig = (cfg) => {
   const box = $('repeatConfig');
   if (!box) return;
   cfg = cfg || {};
-  const rule = $('fRepeat') ? $('fRepeat').value : 'none';
+  const rule = selVal('fRepeat', 'none');
   // 重复待办由配置决定时间，隐藏下方的开始/结束时间字段
   const tf = $('timeFields');
   if (tf) tf.style.display = (rule === 'none') ? '' : 'none';
@@ -1106,12 +1110,12 @@ window.renderRepeatConfig = (cfg) => {
     box.innerHTML = `
       <div class="rc-row">
         <span class="rc-label">开始</span>
-        <select id="rcSw">${weekdayOptions(sw)}</select>
+        ${weekdaySelectHtml('rcSw', sw)}
         ${timeFieldHtml('rcSt', st)}
       </div>
       <div class="rc-row">
         <span class="rc-label">结束</span>
-        <select id="rcEw">${weekdayOptions(ew)}</select>
+        ${weekdaySelectHtml('rcEw', ew)}
         ${timeFieldHtml('rcEt', et)}
       </div>
       <div class="rc-tip">每周从开始周几到结束周几重复，完成后自动生成下一周。</div>`;
@@ -1134,16 +1138,39 @@ window.renderRepeatConfig = (cfg) => {
   }
 };
 function collectRepeatConfig() {
-  const rule = $('fRepeat') ? $('fRepeat').value : 'none';
+  const rule = selVal('fRepeat', 'none');
   if (rule === 'none') return '';
   const g = id => $(id) ? $(id).value : '';
   if (rule === 'daily') return JSON.stringify({ st: g('rcSt'), et: g('rcEt') });
-  if (rule === 'weekly') return JSON.stringify({ sw: +g('rcSw'), st: g('rcSt'), ew: +g('rcEw'), et: g('rcEt') });
+  if (rule === 'weekly') return JSON.stringify({ sw: +selVal('rcSw'), st: g('rcSt'), ew: +selVal('rcEw'), et: g('rcEt') });
   if (rule === 'monthly') return JSON.stringify({ sd: +g('rcSd'), st: g('rcSt'), ed: +g('rcEd'), et: g('rcEt') });
   return '';
 }
+// 弹窗里的「重复 / 提前提醒」也换成自绘下拉：原生 select 的展开列表由系统绘制，
+// 改不了样式，跟设置页的两套外观永远对不上。
+$('fRepeatSlot').innerHTML = winSelectHtml('fRepeat', {
+  value: 'none',
+  options: [
+    { value: 'none', label: '不重复' },
+    { value: 'daily', label: '每天' },
+    { value: 'weekly', label: '每周' },
+    { value: 'monthly', label: '每月' }
+  ],
+  onChange: 'onRepeatRuleChange'
+});
+$('fBeforeSlot').innerHTML = winSelectHtml('fBefore', {
+  value: '0',
+  options: [
+    { value: '0', label: '准点（0 分钟）' },
+    { value: '5', label: '提前 5 分钟' },
+    { value: '10', label: '提前 10 分钟' },
+    { value: '15', label: '提前 15 分钟' },
+    { value: '30', label: '提前 30 分钟' },
+    { value: '60', label: '提前 60 分钟' }
+  ]
+});
 // 选择变化时用空配置重建（保留默认时分）
-$('fRepeat').addEventListener('change', () => window.renderRepeatConfig());
+window.onRepeatRuleChange = () => window.renderRepeatConfig();
 // 起止时间输入框联动：调整一方后另一方自动收敛，保证开始 <= 结束
 $('fStartTime').addEventListener('change', syncStartChanged);
 $('fEndTime').addEventListener('change', syncEndChanged);
@@ -1227,8 +1254,8 @@ async function openEdit(id) {
   $('fStartTime').value = startVal.slice(11, 16) || '09:00';
   setDateButton('end', dueVal.slice(0, 10));
   $('fEndTime').value = dueVal.slice(11, 16) || '17:00';
-  $('fBefore').value = String(t ? t.remind_before : 0);
-  $('fRepeat').value = (t && t.repeat_rule) || 'none';
+  setSelVal('fBefore', t ? t.remind_before : 0);
+  setSelVal('fRepeat', (t && t.repeat_rule) || 'none');
   // 重复配置区：编辑时回填原配置，新建时用默认时分
   window.renderRepeatConfig(t ? parseRepeatCfg(t) : {});
   $('editOverlay').classList.add('show');
@@ -1257,8 +1284,8 @@ $('editSave').addEventListener('click', async () => {
   }
   const data = {
     id: state.editingId, title, notes: $('fNotes').value.trim(),
-    start_at, due_at, remind_before: +$('fBefore').value,
-    repeat_rule: $('fRepeat').value,
+    start_at, due_at, remind_before: +selVal('fBefore', 0),
+    repeat_rule: selVal('fRepeat', 'none'),
     repeat_config: collectRepeatConfig(),
   };
   const err = await pywebview.api.save(data);
@@ -1348,6 +1375,21 @@ function winSelectHtml(id, def) {
       <svg class="win-sel-arrow" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
     </button>
   </div>`;
+}
+
+// 读写自绘下拉的值：state.winSelects 是唯一数据源，触发框文字跟着一起更新
+function selVal(id, dflt) {
+  const def = state.winSelects[id];
+  return def ? def.value : (dflt === undefined ? '' : dflt);
+}
+function setSelVal(id, value) {
+  const def = state.winSelects[id];
+  if (!def) return;
+  def.value = String(value);
+  const cur = def.options.find(o => String(o.value) === String(value));
+  const btn = document.querySelector(`.win-sel-btn[data-ws="${id}"]`);
+  const label = btn && btn.querySelector('.win-sel-label');
+  if (label && cur) label.textContent = cur.label;
 }
 
 function closeWinSelect() {

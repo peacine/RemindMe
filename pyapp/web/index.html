@@ -504,6 +504,9 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
   height:36px; padding-top:0; padding-bottom:0;
 }
 .dialog-edit .field textarea { height:58px; }
+/* 弹窗内的下拉：跟设置页同一套自绘组件，宽度撑满所在列 */
+.dialog-edit .field .win-select { display:block; width:100%; }
+.dialog-edit .field .win-sel-btn { width:100%; min-width:0; }
 .dialog-edit .repeat-config { margin-top:0; margin-bottom:12px; }
 .field-row2 { display:flex; gap:12px; }
 .field-row2 > div { flex:1; min-width:0; }
@@ -540,6 +543,9 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .rc-row .tp-wrap { width:104px; flex:none; height:35px; }
 .rc-row .tp-wrap input { padding:0 19px 0 8px; font-size:13px; background:var(--card); }
 .rc-row .tp-wrap .tp-ico { right:6px; }
+/* 重复配置里的周几下拉：与同行的时分框（35px / 104px）对齐 */
+.rc-row .win-select { flex:none; }
+.rc-row .win-sel-btn { width:104px; min-width:0; height:35px; padding:0 8px; font-size:13px; }
 
 /* 时间选择浮层（两列：时 / 分；双击即确定） */
 .time-pop {
@@ -809,23 +815,11 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
     <div class="field field-row2">
       <div>
         <label>重复</label>
-        <select id="fRepeat" onchange="renderRepeatConfig()">
-          <option value="none">不重复</option>
-          <option value="daily">每天</option>
-          <option value="weekly">每周</option>
-          <option value="monthly">每月</option>
-        </select>
+        <div id="fRepeatSlot"></div>
       </div>
       <div>
         <label>提前提醒</label>
-        <select id="fBefore">
-          <option value="0">准点（0 分钟）</option>
-          <option value="5">提前 5 分钟</option>
-          <option value="10">提前 10 分钟</option>
-          <option value="15">提前 15 分钟</option>
-          <option value="30">提前 30 分钟</option>
-          <option value="60">提前 60 分钟</option>
-        </select>
+        <div id="fBeforeSlot"></div>
       </div>
     </div>
     <div id="repeatConfig" class="repeat-config"></div>
