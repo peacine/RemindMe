@@ -1203,8 +1203,8 @@ class Api:
         """四角缩放：按下角落热区后由后台线程轮询光标改窗口大小。
 
         frameless 窗口没有系统边框可拖，所以这条路径自己算新矩形。最小尺寸与
-        create_window 的 min_size 保持一致（都是屏幕工作区的四分之一，逻辑像素），
-        按窗口 DPI 换算成物理像素后夹住，拖到最小也不会把界面挤坏。
+        create_window 的 min_size 保持一致（都是屏幕工作区的一半），按窗口所在
+        显示器的工作区换算成物理像素后夹住，拖到最小也不会把界面挤坏。
         """
         hwnd = self._win_hwnd()
         if not hwnd:
@@ -1234,8 +1234,14 @@ class Api:
                 dpi = u.GetDpiForWindow(h) or 96
             except Exception:
                 dpi = 96
-            min_w = max(int(MIN_WIN_W * dpi / 96), 320)
-            min_h = max(int(MIN_WIN_H * dpi / 96), 240)
+            # 最小尺寸 = 窗口所在那块屏工作区的一半（物理像素）；取不到工作区时
+            # 退回主屏算出的 MIN_WIN_W/H 按 DPI 换算
+            wa = _monitor_work_area(hwnd)
+            if wa:
+                min_w, min_h = wa[2] // 2, wa[3] // 2
+            else:
+                min_w = max(int(MIN_WIN_W * dpi / 96), 320)
+                min_h = max(int(MIN_WIN_H * dpi / 96), 240)
             while self._app.running:
                 if not (u.GetAsyncKeyState(0x01) & 0x8000):
                     break
@@ -2028,7 +2034,7 @@ def _fit_saved_rect(rect, min_w, min_h):
 
     换过分辨率、改过缩放、或那块显示器已经拔掉时，原样摆过去可能整窗落在屏幕外，
     这里按「至少 160px 宽 + 标题栏在屏内」夹一次；连中心点都不在任何显示器上就
-    返回 None，让调用方回落到默认的「工作区一半并居中」。
+    返回 None，让调用方回落到默认的「工作区 3/4 并居中」。
     """
     u = ctypes.windll.user32
     x, y, w, h = rect
@@ -2081,7 +2087,7 @@ def save_window_rect(hwnd=None, force=False):
 
 
 def apply_default_window_size(window=None):
-    """摆主窗口：有记忆就还原上次的位置和大小，没有就「工作区一半并居中」。
+    """摆主窗口：有记忆就还原上次的位置和大小，没有就「工作区 3/4 并居中」。
 
     create_window 的 width/height 会经过 WinForms 的 DPI 换算，实测比请求值小一截
     （150% 缩放下宽少 22、高少 56 物理像素），所以窗口一显示就按物理像素再摆一次。
@@ -2120,7 +2126,7 @@ def apply_default_window_size(window=None):
             return
         wa = mi.rcWork
         aw, ah = wa.right - wa.left, wa.bottom - wa.top
-        w, hh = aw // 2, ah // 2
+        w, hh = aw * 3 // 4, ah * 3 // 4
         x = wa.left + (aw - w) // 2
         y = wa.top + (ah - hh) // 2
         u.SetWindowPos(h, None, x, y, w, hh, 0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
@@ -2490,12 +2496,12 @@ def main():
         return
     _log("单实例锁已获取")
 
-    # 打开时窗口 = 屏幕工作区的一半；四角缩放的最小尺寸 = 工作区的四分之一。
+    # 首次打开窗口 = 屏幕工作区的 3/4；四角缩放的最小尺寸 = 工作区的一半。
     # 这里量到的还是 DPI 未感知的逻辑像素（pywebview 要到 start() 才 SetProcessDPIAware），
     # 而 create_window 的 width/height/min_size 也按逻辑像素处理，两者单位一致。
     _, _, wa_w, wa_h = work_area()
-    win_w, win_h = max(wa_w // 2, 480), max(wa_h // 2, 360)
-    MIN_WIN_W, MIN_WIN_H = max(wa_w // 4, 360), max(wa_h // 4, 280)
+    win_w, win_h = max(wa_w * 3 // 4, 480), max(wa_h * 3 // 4, 360)
+    MIN_WIN_W, MIN_WIN_H = max(wa_w // 2, 360), max(wa_h // 2, 280)
     _log(f"工作区 {wa_w}x{wa_h}，默认窗口 {win_w}x{win_h}，最小尺寸 {MIN_WIN_W}x{MIN_WIN_H}")
 
     app = App()
@@ -2506,7 +2512,7 @@ def main():
         width=win_w, height=win_h, min_size=(MIN_WIN_W, MIN_WIN_H),
         background_color="#F3F3F3", text_select=False,
         frameless=True, easy_drag=False)
-    # 打开时的尺寸：屏幕工作区的一半并居中（必须在窗口显示后按物理像素摆，见函数内说明）
+    # 首次打开时的尺寸：屏幕工作区的 3/4 并居中（必须在窗口显示后按物理像素摆，见函数内说明）
     app.window.events.shown += apply_default_window_size
     # 自绘标题栏：窗口显示后关闭 Mica，保证标题栏与侧边栏颜色一致。
     app.window.events.shown += prepare_frameless
