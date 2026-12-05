@@ -517,6 +517,50 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
   padding:0 2px; text-align:center; font-size:12.5px;
 }
 .time-row input[type=time] { padding:0 1px 0 4px; font-size:12.5px; }
+
+/* 时间框：原生 input[type=time] 的弹层由 WebView2 内部绘制，脚本碰不到，
+   双击确认根本加不进去。所以时间框改成「只读文本框 + 自绘弹层」：
+   单击选中即时生效，双击直接确定并收起。 */
+.tp-wrap { position:relative; }
+.tp-wrap input {
+  width:100%; height:100%; padding:0 20px 0 6px;
+  background:var(--bg); border:1px solid var(--border); border-radius:5px;
+  font-family:var(--font); color:var(--text); cursor:pointer; outline:none;
+  transition:border-color .15s;
+  /* 只读字段，点上去不该出现闪烁光标（框只是选择入口，不是输入框） */
+  caret-color:transparent;
+}
+.tp-wrap input:hover, .tp-wrap input:focus, .tp-wrap input.open { border-color:var(--accent); }
+.tp-wrap .tp-ico {
+  position:absolute; right:6px; top:50%; transform:translateY(-50%);
+  width:12px; height:12px; color:var(--text3); pointer-events:none;
+}
+.tp-wrap .tp-ico use { display:block; }
+.dialog-edit .field .tp-wrap input { font-size:12.5px; }
+.rc-row .tp-wrap { width:104px; flex:none; height:35px; }
+.rc-row .tp-wrap input { padding:0 19px 0 8px; font-size:13px; background:var(--card); }
+.rc-row .tp-wrap .tp-ico { right:6px; }
+
+/* 时间选择浮层（两列：时 / 分；双击即确定） */
+.time-pop {
+  position:fixed; z-index:120; display:none; gap:2px; padding:6px;
+  background:var(--card); border:1px solid var(--border); border-radius:6px;
+  box-shadow:0 8px 24px rgba(0,0,0,.18);
+}
+.time-pop.show { display:flex; }
+/* 不要写 scrollbar-width：一旦写了，Chromium 就用系统滚动条，::-webkit-scrollbar 失效，
+   会出现上下两个三角箭头按钮 */
+.tp-col { overflow-y:auto; max-height:210px; }
+.tp-col::-webkit-scrollbar { width:6px; }
+.tp-col::-webkit-scrollbar-thumb { background:rgba(128,128,128,.35); border-radius:3px; }
+.tp-col::-webkit-scrollbar-track { background:transparent; }
+.tp-item {
+  display:block; width:54px; height:30px; border:none; background:transparent;
+  border-radius:4px; color:var(--text); font-family:var(--font); font-size:12.5px;
+  cursor:pointer; outline:none;
+}
+.tp-item:hover { background:rgba(128,128,128,.16); }
+.tp-item.sel { background:var(--accent); color:#fff; font-weight:600; }
 /* 箭头用 SVG 而不是字符「→」：字符的墨迹在行盒里整体偏上，靠 line-height 调不精确 */
 .time-row .arrow {
   display:flex; align-items:center; justify-content:center; height:36px;
@@ -695,6 +739,13 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
       <path d="M4 5.5V11h5.5"/>
     </g>
   </symbol>
+  <!-- 时间框右侧的时钟图标：用 currentColor，深浅色主题都能跟着变 -->
+  <symbol id="ic-clock" viewBox="0 0 24 24">
+    <g stroke="currentColor" stroke-width="2.1" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="8.6"/>
+      <path d="M12 7.4V12l3.3 2"/>
+    </g>
+  </symbol>
 </svg>
 <div class="titlebar pywebview-drag-region" id="titlebar" ondblclick="tbDoubleClick(event)">
   <span class="tb-icon">
@@ -781,10 +832,16 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
       <label>时间（开始 → 结束）</label>
       <div class="time-row">
         <button type="button" class="date-pick placeholder" id="fStartDate" onclick="openCalendar('start', this)">选择日期</button>
-        <input type="time" id="fStartTime" value="09:00">
+        <div class="tp-wrap">
+          <input type="text" readonly id="fStartTime" value="09:00" onclick="openTimePicker(this)">
+          <svg class="tp-ico" aria-hidden="true"><use href="#ic-clock"/></svg>
+        </div>
         <span class="arrow" aria-hidden="true"><svg viewBox="0 0 12 10" width="11" height="10"><path d="M1.2 5h8.3M6.6 1.9 9.7 5 6.6 8.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
         <button type="button" class="date-pick" id="fEndDate" onclick="openCalendar('end', this)">选择日期</button>
-        <input type="time" id="fEndTime" value="10:00">
+        <div class="tp-wrap">
+          <input type="text" readonly id="fEndTime" value="10:00" onclick="openTimePicker(this)">
+          <svg class="tp-ico" aria-hidden="true"><use href="#ic-clock"/></svg>
+        </div>
       </div>
     </div>
     <div class="err" id="editErr"></div>
@@ -881,6 +938,12 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
   </div>
   <div id="calBody"></div>
   <div class="cal-foot"><button type="button" class="btn small" id="calToday">回到今天</button></div>
+</div>
+
+<!-- 时间选择浮层（时 / 分两列，双击即确定） -->
+<div class="time-pop" id="timePopup">
+  <div class="tp-col" id="tpHours"></div>
+  <div class="tp-col" id="tpMins"></div>
 </div>
 
 

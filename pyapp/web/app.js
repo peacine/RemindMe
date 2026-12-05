@@ -780,7 +780,97 @@ document.addEventListener('click', e => {
       e.clientY >= box.top && e.clientY <= box.bottom) return;
   closeCalendar();
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeCalendar(); });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  closeCalendar();
+  closeTimePicker();
+});
+
+// ---------- 时间选择（自绘弹层，双击即确定） ----------
+// 原生 input[type=time] 的弹层是 WebView2 自己绘制的原生控件，DOM 里根本拿不到，
+// 所以「双击确定」没法加在它上面。这里把时间框换成只读文本框，弹层自己画：
+// 单击时/分即生效（相当于边选边预览），双击同一项 = 确定并收起，点外面或 Esc 也算确定。
+let tpInput = null;   // 当前正在编辑的输入框
+let tpHour = 0, tpMin = 0;
+
+function timeFieldHtml(id, value) {
+  return `<div class="tp-wrap"><input type="text" readonly id="${id}" value="${esc(value)}"`
+    + ` onclick="openTimePicker(this)"><svg class="tp-ico" aria-hidden="true"><use href="#ic-clock"/></svg></div>`;
+}
+function tpBuild() {
+  if ($('tpHours').childElementCount) return;
+  const col = max => Array.from({ length: max }, (_, i) =>
+    `<button type="button" class="tp-item" data-v="${i}">${pad2(i)}</button>`).join('');
+  $('tpHours').innerHTML = col(24);
+  $('tpMins').innerHTML = col(60);
+}
+// 只切 class，不重绘节点：重绘会让双击的第二次点击落在一个新节点上，dblclick 就发不出来
+function tpMark() {
+  [...$('tpHours').children].forEach(b => b.classList.toggle('sel', +b.dataset.v === tpHour));
+  [...$('tpMins').children].forEach(b => b.classList.toggle('sel', +b.dataset.v === tpMin));
+}
+function tpScrollToSel() {
+  [['tpHours', tpHour], ['tpMins', tpMin]].forEach(([id, v]) => {
+    const c = $(id), it = c.children[v];
+    if (!it) return;
+    c.scrollTop = it.offsetTop - (c.clientHeight - it.offsetHeight) / 2;
+  });
+}
+function openTimePicker(input) {
+  const m = /^(\d{1,2}):(\d{2})/.exec(input.value || '') || [];
+  tpHour = Math.min(23, Math.max(0, +(m[1] || 0)));
+  tpMin = Math.min(59, Math.max(0, +(m[2] || 0)));
+  if (tpInput && tpInput !== input) tpInput.classList.remove('open');
+  tpInput = input;
+  tpBuild();
+  tpMark();
+  const pop = $('timePopup');
+  pop.classList.add('show');
+  input.classList.add('open');
+  const r = input.getBoundingClientRect();
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  let left = r.right - w;                    // 右对齐输入框，弹层不会伸出弹窗外
+  if (left + w > window.innerWidth - 12) left = window.innerWidth - w - 12;
+  if (left < 12) left = 12;
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 12) top = Math.max(12, r.top - h - 6);
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+  tpScrollToSel();
+}
+function closeTimePicker() {
+  const pop = $('timePopup');
+  if (!pop) return;
+  pop.classList.remove('show');
+  if (tpInput) tpInput.classList.remove('open');
+  tpInput = null;
+}
+function tpSet(h, m) {
+  tpHour = h; tpMin = m;
+  tpMark();
+  if (!tpInput) return;
+  const v = `${pad2(h)}:${pad2(m)}`;
+  if (tpInput.value === v) return;
+  tpInput.value = v;
+  // 走 change 事件，起止时间联动的现有监听照旧生效
+  tpInput.dispatchEvent(new Event('change', { bubbles: true }));
+}
+function tpItemPick(e, close) {
+  const it = e.target.closest && e.target.closest('.tp-item');
+  if (!it) return;
+  e.stopPropagation();
+  const isHour = it.parentElement.id === 'tpHours';
+  const v = +it.dataset.v;
+  tpSet(isHour ? v : tpHour, isHour ? tpMin : v);
+  if (close) closeTimePicker();
+}
+$('timePopup').addEventListener('click', e => tpItemPick(e, false));
+$('timePopup').addEventListener('dblclick', e => tpItemPick(e, true));
+document.addEventListener('click', e => {
+  if (!$('timePopup').classList.contains('show')) return;
+  if (e.target.closest('#timePopup') || e.target.closest('.tp-wrap')) return;
+  closeTimePicker();
+});
 
 // ---------- 归档筛选（全部/今年/本月/本周/指定年/月/周） ----------
 function isoWeeksInYear(year) {
@@ -1006,9 +1096,9 @@ window.renderRepeatConfig = (cfg) => {
     box.innerHTML = `
       <div class="rc-row">
         <span class="rc-label">每天</span>
-        <input type="time" id="rcSt" value="${esc(st)}">
+        ${timeFieldHtml('rcSt', st)}
         <span class="rc-sep">至</span>
-        <input type="time" id="rcEt" value="${esc(et)}">
+        ${timeFieldHtml('rcEt', et)}
       </div>
       <div class="rc-tip">每天在该时间段重复，完成后自动生成下一天。</div>`;
   } else if (rule === 'weekly') {
@@ -1017,12 +1107,12 @@ window.renderRepeatConfig = (cfg) => {
       <div class="rc-row">
         <span class="rc-label">开始</span>
         <select id="rcSw">${weekdayOptions(sw)}</select>
-        <input type="time" id="rcSt" value="${esc(st)}">
+        ${timeFieldHtml('rcSt', st)}
       </div>
       <div class="rc-row">
         <span class="rc-label">结束</span>
         <select id="rcEw">${weekdayOptions(ew)}</select>
-        <input type="time" id="rcEt" value="${esc(et)}">
+        ${timeFieldHtml('rcEt', et)}
       </div>
       <div class="rc-tip">每周从开始周几到结束周几重复，完成后自动生成下一周。</div>`;
   } else if (rule === 'monthly') {
@@ -1032,13 +1122,13 @@ window.renderRepeatConfig = (cfg) => {
         <span class="rc-label">开始</span>
         <input type="number" id="rcSd" min="1" max="31" value="${+sd}">
         <span class="rc-sep">日</span>
-        <input type="time" id="rcSt" value="${esc(st)}">
+        ${timeFieldHtml('rcSt', st)}
       </div>
       <div class="rc-row">
         <span class="rc-label">结束</span>
         <input type="number" id="rcEd" min="1" max="31" value="${+ed}">
         <span class="rc-sep">日</span>
-        <input type="time" id="rcEt" value="${esc(et)}">
+        ${timeFieldHtml('rcEt', et)}
       </div>
       <div class="rc-tip">每月这些日期重复，完成后自动生成下个月（日期超出当月天数时取月末）。</div>`;
   }
@@ -1115,6 +1205,7 @@ $('detailClose').addEventListener('click', () => { clearDetailSelection(); $('de
 $('detailOverlay').addEventListener('click', e => { if (e.target === $('detailOverlay')) { clearDetailSelection(); $('detailOverlay').classList.remove('show'); } });
 async function openEdit(id) {
   state.editingId = id;
+  closeTimePicker();
   $('editErr').textContent = '';
   let t = null;
   if (id) t = await pywebview.api.get(id);
@@ -1143,8 +1234,8 @@ async function openEdit(id) {
   $('editOverlay').classList.add('show');
   setTimeout(()=>$('fTitle').focus(), 50);
 }
-$('editCancel').addEventListener('click', () => $('editOverlay').classList.remove('show'));
-$('editOverlay').addEventListener('click', e => { if (e.target === $('editOverlay')) $('editOverlay').classList.remove('show'); });
+$('editCancel').addEventListener('click', () => { closeTimePicker(); $('editOverlay').classList.remove('show'); });
+$('editOverlay').addEventListener('click', e => { if (e.target === $('editOverlay')) { closeTimePicker(); $('editOverlay').classList.remove('show'); } });
 $('editSave').addEventListener('click', async () => {
   $('editErr').textContent = '';
   const title = $('fTitle').value.trim();
@@ -1172,6 +1263,7 @@ $('editSave').addEventListener('click', async () => {
   };
   const err = await pywebview.api.save(data);
   if (err) { $('editErr').textContent = err; return; }
+  closeTimePicker();
   $('editOverlay').classList.remove('show');
   // 清空搜索词，否则新建/编辑后的待办会被残留的搜索条件过滤掉，看起来像“没保存”
   clearTimeout(searchTimer);
