@@ -241,20 +241,27 @@ $('doneOk').addEventListener('click', async function () {
   if (btn.disabled) return;                 // 连点只算一次，避免重复完成
   btn.disabled = true;
   const tid = data.id, rid = data.rid, notes = $('notes').value || '';
+  let err = null;
   try {
     // 先落库再关窗：以前是先隐藏窗口再调后端，后端万一没执行成功，
     // 窗口已经没了、也没有任何提示，用户只会觉得「确认完成了却没归档」。
     // 2.5 秒兜底，桥接异常时窗口也不会一直卡着不关。
-    await Promise.race([
+    err = await Promise.race([
       pywebview.api.complete(tid, notes),
-      new Promise(function (resolve) { setTimeout(resolve, 2500); })
+      new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 2500); })
     ]);
-    try { await pywebview.api.mark_triggered(rid); } catch (e) {}
   } catch (e) {
-  } finally {
-    btn.disabled = false;
-    hide();
+    err = '完成失败：' + (e && e.message ? e.message : e);
   }
+  if (err) {
+    // 失败就留在浮窗里，按钮恢复可点，用户能重试；不能关窗假装成功
+    btn.disabled = false;
+    $('tag').textContent = '⚠ ' + String(err);
+    return;
+  }
+  try { await pywebview.api.mark_triggered(rid); } catch (e) {}
+  btn.disabled = false;
+  hide();
 });
 
 document.addEventListener('keydown', function (e) {

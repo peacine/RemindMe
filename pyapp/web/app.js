@@ -989,8 +989,19 @@ $('completeOverlay').addEventListener('click', e => {
 $('completeOk').addEventListener('click', async () => {
   const id = state.completingId;
   if (!id) return;
+  const btn = $('completeOk');
+  if (btn.disabled) return;              // 连点只算一次
+  btn.disabled = true;
   const notes = $('fCompleteNotes').value.trim();
-  await pywebview.api.complete(id, notes);
+  let err = null;
+  try {
+    err = await pywebview.api.complete(id, notes);
+  } catch (e) {
+    err = '完成失败：' + (e && e.message ? e.message : e);
+  } finally {
+    btn.disabled = false;
+  }
+  if (err) { toast('完成失败', err, true); return; }   // 失败时保留弹窗，用户可以重试
   $('completeOverlay').classList.remove('show');
   state.completingId = null;
   // 修复：完成后归档树缓存失效，切到归档页能立刻看到新记录
@@ -1180,9 +1191,10 @@ function detailRepeatText(t) {
   const rep = REPEAT_LABEL[t.repeat_rule] || '';
   if (!rep) return '';
   const c = parseRepeatCfg(t);
+  const wd = v => WEEKDAYS[+v] || '周一';   // 配置里存的是 0~6，展示成「周一…周日」
   if (t.repeat_rule === 'daily') return `${rep} ${c.st||''} → ${c.et||''}`;
-  if (t.repeat_rule === 'weekly') return `${rep} 周${c.sw||''} ${c.st||''} → 周${c.ew||''} ${c.et||''}`;
-  if (t.repeat_rule === 'monthly') return `${rep} ${c.sd||''}日 ${c.st||''} → ${c.ed||''}日 ${c.et||''}`;
+  if (t.repeat_rule === 'weekly') return `${rep} ${wd(c.sw)} ${c.st||''} → ${wd(c.ew)} ${c.et||''}`;
+  if (t.repeat_rule === 'monthly') return `${rep} ${c.sd||1}日 ${c.st||''} → ${c.ed||1}日 ${c.et||''}`;
   return rep;
 }
 function detailWhen(t) {
@@ -1234,6 +1246,11 @@ async function openEdit(id) {
   state.editingId = id;
   closeTimePicker();
   $('editErr').textContent = '';
+  // 上一轮为旧数据临时补的下拉选项（历史遗留值）不要带到这次来
+  ['fBefore', 'fRepeat'].forEach(k => {
+    const d = state.winSelects[k];
+    if (d) d.options = d.options.filter(o => !o.temp);
+  });
   let t = null;
   if (id) t = await pywebview.api.get(id);
   $('editTitle').textContent = id ? '编辑待办' : '新建待办';
@@ -1364,9 +1381,22 @@ $('remindDone').addEventListener('click', async () => {
 // ---------- Win11 风格下拉 ----------
 // 触发器和浮层都在 DOM 里自行绘制，浮层挂到 body 并使用 fixed 定位，
 // 这样不会被设置页滚动容器裁切；值仍由 state.winSelects 统一管理。
+// 触发框上要显示的文字：历史遗留值不在预设选项里时补一个临时选项，
+// 否则 find 不到就会渲染成空白（备份保留天数允许 7~180 任意值，很容易踩到）
+function wsEnsureOption(id, def) {
+  let cur = def.options.find(o => String(o.value) === String(def.value));
+  if (cur || def.value === '' || def.value == null) return cur;
+  const label = def.fallbackLabel
+    ? def.fallbackLabel(def.value)
+    : (id === 'fBefore' ? `提前 ${def.value} 分钟` : String(def.value));
+  cur = { value: String(def.value), label, temp: true };
+  def.options.push(cur);
+  return cur;
+}
+
 function winSelectHtml(id, def) {
   state.winSelects[id] = def;
-  const cur = def.options.find(o => o.value === def.value);
+  const cur = wsEnsureOption(id, def);
   return `<div class="win-select" data-ws-wrap="${esc(id)}">
     <button type="button" class="win-sel-btn" data-ws="${esc(id)}"
             aria-haspopup="listbox" aria-expanded="false"
@@ -1386,7 +1416,7 @@ function setSelVal(id, value) {
   const def = state.winSelects[id];
   if (!def) return;
   def.value = String(value);
-  const cur = def.options.find(o => String(o.value) === String(value));
+  const cur = wsEnsureOption(id, def);
   const btn = document.querySelector(`.win-sel-btn[data-ws="${id}"]`);
   const label = btn && btn.querySelector('.win-sel-label');
   if (label && cur) label.textContent = cur.label;
@@ -1667,6 +1697,7 @@ async function renderSettings() {
         <div class="info"><div class="t">备份保留</div><div class="d">${bkKeepDesc}</div></div>
         ${winSelectHtml('backupKeep', {
           value: String(bkKeep),
+          fallbackLabel: v => v + ' 天',
           options: [
             { value: '7', label: '7 天' },
             { value: '15', label: '15 天' },

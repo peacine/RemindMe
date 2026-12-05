@@ -414,6 +414,31 @@ class Database:
         except Exception:
             return None
 
+    @staticmethod
+    def _cfg_int(cfg, key, default, lo, hi):
+        """从重复配置里取一个整数并夹到 [lo, hi]。
+
+        前端的「每月几号」是自由输入框，空值 / 0 / 99 / 非数字都可能传进来；
+        不夹住的话 date(y, m, 0) 会直接抛 ValueError，新建和「完成」都会失败。
+        """
+        try:
+            v = int(cfg.get(key, default))
+        except (TypeError, ValueError):
+            v = default
+        return max(lo, min(hi, v))
+
+    @staticmethod
+    def _cfg_hm(cfg, key, default):
+        """取 'HH:MM'，非法或越界时回落到默认值（避免 _hm_to_dt 返回 None）。"""
+        v = str(cfg.get(key, default) or default).strip()
+        try:
+            hh, mm = [int(x) for x in v.split(':')[:2]]
+        except (TypeError, ValueError):
+            return default
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return default
+        return "%02d:%02d" % (hh, mm)
+
     @classmethod
     def first_occurrence(cls, rule, cfg, base=None):
         """按重复配置推算首条（落在当前周期）的 (start_at, due_at)。
@@ -426,15 +451,15 @@ class Database:
         base = base or datetime.now()
         cfg = cfg or {}
         if rule == 'daily':
-            st = cfg.get('st', '09:00'); et = cfg.get('et', '10:00')
+            st = cls._cfg_hm(cfg, 'st', '09:00'); et = cls._cfg_hm(cfg, 'et', '10:00')
             sd = cls._hm_to_dt(base.date(), st)
             ed = cls._hm_to_dt(base.date(), et)
             if ed and sd and ed <= sd:
                 ed += timedelta(days=1)
             return sd, ed
         if rule == 'weekly':
-            sw = int(cfg.get('sw', 0)); ew = int(cfg.get('ew', sw))
-            st = cfg.get('st', '09:00'); et = cfg.get('et', '18:00')
+            sw = cls._cfg_int(cfg, 'sw', 0, 0, 6); ew = cls._cfg_int(cfg, 'ew', sw, 0, 6)
+            st = cls._cfg_hm(cfg, 'st', '09:00'); et = cls._cfg_hm(cfg, 'et', '18:00')
             monday = base.date() - timedelta(days=base.weekday())
             sd = cls._hm_to_dt(monday + timedelta(days=sw), st)
             off = (ew - sw) % 7
@@ -443,8 +468,8 @@ class Database:
                 ed += timedelta(weeks=1)
             return sd, ed
         if rule == 'monthly':
-            sd = int(cfg.get('sd', 1)); ed = int(cfg.get('ed', sd))
-            st = cfg.get('st', '09:00'); et = cfg.get('et', '18:00')
+            sd = cls._cfg_int(cfg, 'sd', 1, 1, 31); ed = cls._cfg_int(cfg, 'ed', sd, 1, 31)
+            st = cls._cfg_hm(cfg, 'st', '09:00'); et = cls._cfg_hm(cfg, 'et', '18:00')
             y, m = base.year, base.month
             last = calendar.monthrange(y, m)[1]
             sdt = cls._hm_to_dt(date(y, m, min(sd, last)), st)
@@ -465,12 +490,15 @@ class Database:
           daily:   {}
           weekly:  {sw:开始周几, st:'HH:MM', ew:结束周几, et:'HH:MM'}
           monthly: {sd:开始日, st:'HH:MM', ed:结束日, et:'HH:MM'}
+
+        base 应当是「本条的开始时间」（complete 里就是这么传的）：跨天/跨周的
+        重复待办 due_at 会落在第二天甚至下一周，用 due_at 推下一条会整整跳过一个周期。
         """
         base = base or datetime.now()
         cfg = cfg or {}
         if rule == 'daily':
             # 每天：用配置的起止时分，日期为 base 次日
-            st = cfg.get('st', '09:00'); et = cfg.get('et', '10:00')
+            st = cls._cfg_hm(cfg, 'st', '09:00'); et = cls._cfg_hm(cfg, 'et', '10:00')
             nd = base.date() + timedelta(days=1)
             sd = cls._hm_to_dt(nd, st)
             ed = cls._hm_to_dt(nd, et)
@@ -478,28 +506,25 @@ class Database:
                 ed += timedelta(days=1)
             return sd, ed
         if rule == 'weekly':
-            sw = int(cfg.get('sw', 0)); ew = int(cfg.get('ew', sw))
-            st = cfg.get('st', '09:00'); et = cfg.get('et', '18:00')
-            # 找 base 之后（含当天若尚未过）下一个开始周几
-            # Python weekday(): 周一=0 … 周日=6，与前端约定一致，无需转换
+            sw = cls._cfg_int(cfg, 'sw', 0, 0, 6); ew = cls._cfg_int(cfg, 'ew', sw, 0, 6)
+            st = cls._cfg_hm(cfg, 'st', '09:00'); et = cls._cfg_hm(cfg, 'et', '18:00')
+            # 找 base 之后下一个开始周几（当天且开始时刻还没过才算今天）
             cur = base.weekday()
             delta = (sw - cur) % 7
-            if delta == 0 and cls._hm_to_dt(base.date(), st) and cls._hm_to_dt(base.date(), st) > base:
-                delta = 0
-            elif delta == 0:
-                delta = 7
+            if delta == 0:
+                today_st = cls._hm_to_dt(base.date(), st)
+                delta = 0 if (today_st and today_st > base) else 7
             start_date = base.date() + timedelta(days=delta)
             sd = cls._hm_to_dt(start_date, st)
-            # 结束周几相对开始周几的偏移
+            # 结束周几相对开始周几的偏移；sw==ew 且 et<=st 视为跨到下周（与首条口径一致）
             off = (ew - sw) % 7
-            if off == 0:
-                ed = sd
-            else:
-                ed = cls._hm_to_dt(start_date + timedelta(days=off), et)
+            ed = cls._hm_to_dt(start_date + timedelta(days=off), et)
+            if ed and sd and ed <= sd:
+                ed += timedelta(weeks=1)
             return sd, ed
         if rule == 'monthly':
-            sd = int(cfg.get('sd', 1)); ed = int(cfg.get('ed', sd))
-            st = cfg.get('st', '09:00'); et = cfg.get('et', '18:00')
+            sd = cls._cfg_int(cfg, 'sd', 1, 1, 31); ed = cls._cfg_int(cfg, 'ed', sd, 1, 31)
+            st = cls._cfg_hm(cfg, 'st', '09:00'); et = cls._cfg_hm(cfg, 'et', '18:00')
             # 下个月
             y = base.year + (base.month // 12)
             m = base.month % 12 + 1
@@ -513,6 +538,9 @@ class Database:
                 # 结束日小于开始日视作跨月
                 y2 = y + (m // 12); m2 = m % 12 + 1
                 end_dt = cls._hm_to_dt(date(y2, m2, min(ed, calendar.monthrange(y2, m2)[1])), et)
+            # ed==sd 且 et<=st：结束时刻落在开始之前，顺延一小时（与首条口径一致）
+            if end_dt and start_dt and end_dt <= start_dt:
+                end_dt = start_dt + timedelta(hours=1)
             return start_dt, end_dt
         return None, None
 
@@ -720,8 +748,20 @@ class Database:
                     cfg = json.loads(cfg_raw) if cfg_raw else {}
                 except Exception:
                     cfg = {}
-                base = self._dt(t.get("due_at")) or now_dt
-                next_start, next_due = self._next_occurrence(rule, cfg, base)
+                # 推下一条要用「本条的开始时间」做基准：跨天/跨周的重复待办 due_at 会落在
+                # 第二天甚至下一周，用 due_at 推算会整整跳过一个周期（每天 22:00→次日 02:00
+                # 的夜班，下一条会变成后天而不是明天）。
+                s_dt = self._dt(t.get("start_at"))
+                d_dt = self._dt(t.get("due_at"))
+                base = s_dt or d_dt or now_dt
+                if s_dt and d_dt and base > d_dt:
+                    base = d_dt   # 脏数据（开始晚于结束）按结束时间推，避免越推越远
+                try:
+                    next_start, next_due = self._next_occurrence(rule, cfg, base)
+                except Exception as e:
+                    # 推算失败绝不能让「完成」本身失败：这条已经归档了，只是没有下一条
+                    _log("推算下一条重复待办失败（%s）：%s" % (t.get("title"), e))
+                    next_start = next_due = None
                 if not next_due:
                     # 无配置（旧数据）回退：按规则平移，时分沿用当前待办
                     step = {'daily': timedelta(days=1), 'weekly': timedelta(weeks=1),
@@ -860,12 +900,24 @@ class Database:
                 WHERE id=?""", (fire, rid))
 
     def snooze_todo(self, tid, minutes):
+        """把整条待办推迟：结束时间改成 N 分钟后，并按新时间重排提醒。
+
+        不能走 update()：重复待办在 update 里会用重复配置重新推算起止时间，
+        把这里改掉的 due_at 覆盖回去，推迟等于没生效。
+        """
         due = datetime.now() + timedelta(minutes=minutes)
-        t = self.get(tid)
-        if t:
-            t["due_at"] = due
-            t["remind_before"] = 0
-            self.update(t)
+        with self.conn() as c:
+            row = c.execute("SELECT start_at FROM todos WHERE id=?", (tid,)).fetchone()
+            if not row:
+                return
+            start = self._dt(row["start_at"])
+            # 开始时间原本就晚于新的结束时间（还没开始的未来事项）时，把它一起往后挪，
+            # 否则会存出「开始 > 结束」的脏数据；已经开始的则保持开始时间不动。
+            if start and start > due:
+                start = due - timedelta(minutes=max(int(minutes or 0), 1))
+            c.execute("UPDATE todos SET start_at=?,due_at=?,remind_before=0 WHERE id=?",
+                      (self._ts(start), self._ts(due), tid))
+            self._rebuild(c, tid, start, due, 0)
 
 # ---------------- 导出 ----------------
 def filter_label(flt):
@@ -949,7 +1001,12 @@ def export_excel(items, path):
     wb.save(path)
 
 def export_pdf(items, path):
-    from reportlab.lib.pagesizes import A4, landscape
+    # PDF 依赖 reportlab，但界面只提供 Excel / TXT 两种导出，这里保留能力并给出
+    # 明确的中文提示，而不是把 ModuleNotFoundError 原样抛给用户。
+    try:
+        from reportlab.lib.pagesizes import A4, landscape
+    except ImportError:
+        raise RuntimeError("当前版本未内置 PDF 导出组件，请改用 Excel 或 TXT 导出")
     from reportlab.lib import colors
     from reportlab.lib.units import mm
     from reportlab.pdfbase import pdfmetrics
@@ -1026,10 +1083,16 @@ class Api:
             return str(e)
 
     def complete(self, tid, notes=""):
-        self._db.complete(tid, notes)
+        try:
+            self._db.complete(tid, notes)
+        except Exception as e:
+            # 完成是用户最核心的操作，异常要落到日志和返回值里，不能让前端弹窗卡住不关
+            _log("完成待办失败（%s）：%s" % (tid, e))
+            return "完成失败：%s" % e
         # 从桌面提醒浮窗点「确认完成」时，主窗口列表看不到任何变化（不会重新渲染），
         # 看起来就像「完成了却不归档」，所以完成后主动让主窗口刷新一次
         self._refresh_main()
+        return None
 
     def _refresh_main(self):
         """通知主窗口重新渲染列表（提醒浮窗里的操作改的是同一份数据）。
@@ -1658,6 +1721,9 @@ class Api:
             shutil.copy2(path, DB_PATH)
             # 触发迁移，兼容旧备份缺少的新字段
             self._db = Database(DB_PATH)
+            # 后台线程（提醒循环、备份循环）拿的是 app.db，这里一起换掉，
+            # 免得恢复后新提醒还按旧连接去读
+            self._app.db = self._db
             return {"ok": True, "msg": "备份已恢复，界面将重新加载"}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
@@ -1856,8 +1922,20 @@ class App:
         if not self.window:
             return
         try:
-            native = self.window.native
-            visible = bool(native.Visible)
+            u = ctypes.windll.user32
+            hwnd = int(self.window.native.Handle.ToInt64())
+            h = ctypes.c_void_p(hwnd)
+            # 最小化时 WinForms 的 Visible 仍是 True，直接走 hide 会把窗口弄成
+            # 「既不在任务栏也不在屏幕」的状态，再按一次热键也回不来。
+            # 最小化一律当作「没显示」：还原 + 置前。
+            if u.IsIconic(h):
+                u.ShowWindow(h, 9)          # SW_RESTORE
+                try:
+                    self.window.show()
+                except Exception:
+                    pass
+                return
+            visible = bool(self.window.native.Visible)
             if visible:
                 self.window.hide()
             else:
@@ -2594,11 +2672,19 @@ def main():
         frameless=True, on_top=True, hidden=True, resizable=False,
         background_color="#FFFFFF", text_select=False)
     def on_remind_closing():
-        # 提醒窗点关闭只隐藏，不销毁（返回 False 取消关闭）
+        # 提醒窗点关闭只隐藏，不销毁（返回 False 取消关闭）。
+        # 必须同时释放队列占位：否则被 Alt+F4 关掉的这条会一直占着「正在显示」，
+        # 后面排队的提醒要等 10 分钟超时才会换上来。
         try:
             app.remind_win.hide()
         except Exception:
             pass
+        app._reminder_visible = False
+        app._pending_show = False
+        try:
+            app.reminder_done()
+        except Exception as e:
+            _log(f"提醒窗关闭后切换下一条失败：{e}")
         return False
     app.remind_win.events.closing += on_remind_closing
 
