@@ -895,6 +895,15 @@ $('completeOk').addEventListener('click', async () => {
   render();
 });
 
+// 桌面提醒浮窗里点了「进行中 / 已完成」后，后端会调用这里让主窗口列表跟着变；
+// 否则数据已经改了，列表却还是旧的，看起来像「确认完成却没归档」。
+// 主窗口正开着编辑/详情等弹窗时不打断，等下一次交互自然刷新。
+window.reminderRefresh = () => {
+  if (document.querySelector('.overlay.show')) return;
+  state.at.loaded = false;
+  render();
+};
+
 // 删除 / 恢复统一走二次确认弹窗；删除是危险操作（红色按钮），恢复是普通操作
 function askConfirm(title, body, onOk, opts) {
   opts = opts || {};

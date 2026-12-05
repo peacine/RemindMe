@@ -706,9 +706,11 @@ class Database:
             # 幂等保护：已归档/已完成的事项再次调用 complete（连点、弹窗与列表同时触发）
             # 直接用 return，绝不能再生成一条下一条重复待办，否则重复项会成倍堆积
             if t.get("is_archived") or (t.get("status") or 0) == 1:
+                _log("完成跳过：待办 %s 已经是已完成/已归档状态" % tid)
                 return
             c.execute("UPDATE todos SET status=1,completed_at=?,is_archived=1,complete_notes=?,in_progress=0 WHERE id=?",
                       (now, notes or "", tid))
+            _log("完成待办 %s：%s" % (tid, t.get("title")))
             c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND is_triggered=0", (tid,))
             # 重复待办：归档当前条后，按规则+配置生成下一条未完成待办
             rule = t.get("repeat_rule") or 'none'
@@ -1025,12 +1027,36 @@ class Api:
 
     def complete(self, tid, notes=""):
         self._db.complete(tid, notes)
+        # 从桌面提醒浮窗点「确认完成」时，主窗口列表看不到任何变化（不会重新渲染），
+        # 看起来就像「完成了却不归档」，所以完成后主动让主窗口刷新一次
+        self._refresh_main()
+
+    def _refresh_main(self):
+        """通知主窗口重新渲染列表（提醒浮窗里的操作改的是同一份数据）。
+
+        不能在当前调用栈里直接 evaluate_js：这次调用本身还挂在 JS 桥接上，
+        同步回调主窗口的脚本容易和主线程互相等待（界面卡住），
+        所以交给后台线程延迟一点再刷。
+        """
+        t = threading.Timer(0.08, self._refresh_main_now)
+        t.daemon = True
+        t.start()
+
+    def _refresh_main_now(self):
+        try:
+            if self._app.window:
+                self._app.window.evaluate_js(
+                    "window.reminderRefresh && window.reminderRefresh()")
+        except Exception as e:
+            _log("刷新主窗口失败：%s" % e)
 
     def update_complete_notes(self, tid, notes=""):
         self._db.update_complete_notes(tid, notes)
 
     def set_in_progress(self, tid, value=True, rid=None):
         self._db.set_in_progress(tid, value, rid)
+        # 同理：提醒浮窗里点「进行中」，主窗口要立刻看到状态变化
+        self._refresh_main()
 
     def delete(self, tid):
         self._db.delete(tid)
@@ -1253,9 +1279,11 @@ class Api:
 
     def hide_reminder(self):
         """隐藏桌面提醒浮窗（提醒页内按钮调用），随后显示排队中的下一条。"""
+        _log("隐藏提醒窗（来自提醒页）")
         try:
             if self._app.remind_win:
                 self._app.remind_win.hide()
+            self._app._reminder_visible = False
         except Exception as e:
             _log("隐藏提醒窗失败: %s" % e)
         try:
@@ -1278,6 +1306,13 @@ class Api:
                 if getattr(self._app, "_pending_show", False):
                     self._app._pending_show = False
                     self._app.remind_win.show()
+                    self._app._reminder_visible = True
+                elif not getattr(self._app, "_reminder_visible", False):
+                    # 坑：pywebview 的 resize() 内部用的是 SetWindowPos(..., SWP_SHOWWINDOW)，
+                    # 会把刚隐藏的窗口重新显示出来。填完成情况→确认完成后页面会收缩高度，
+                    # 这次「量高」发生在隐藏之后，窗口就又被顶出来，看起来像「按了没反应」。
+                    # 所以窗口本来就该是隐藏状态时，量完高再藏回去。
+                    self._app.remind_win.hide()
         except Exception as e:
             _log("调整提醒窗高度失败: %s" % e)
 
@@ -1685,6 +1720,9 @@ class App:
         self._reminder_shown_at = 0.0
         # 新提醒先让页面量好高度（resize_reminder）再显示窗口，避免先弹出 300px 再跳高
         self._pending_show = False
+        # 提醒窗当前是否处于显示状态：resize() 带 SWP_SHOWWINDOW，会把隐藏的窗口重新顶出来，
+        # 所以量完高后要按这个标记把窗口藏回去
+        self._reminder_visible = False
 
     def make_icon(self):
         # 托盘图标直接复用 exe 的 icon.ico，保证两者始终一致；读取失败再降级为代码绘制。
@@ -1923,6 +1961,7 @@ class App:
         try:
             if self.remind_win:
                 self.remind_win.show()
+                self._reminder_visible = True
         except Exception as e:
             _log(f"兜底显示提醒窗失败：{e}")
 
