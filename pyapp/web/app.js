@@ -128,13 +128,15 @@ function inScope(t, range = currentScopeRange()) {
   else itemTo = new Date(8640000000000000);
   // 未设开始时间的待办：开始无限早，只要区间与视图相交就会命中；
   // 但若只有 due 且在视图之前，则不应落入——区间相交判断已覆盖该情况。
+  // 跨天事项（昨天开始、明天结束）靠这一条横跨「今天」。
   if (itemFrom < to && itemTo > from) return true;
-  // 补一条：未完成、且结束时间还没到的事项，即使起点在本视图之后也要展示。
-  // 否则「今天/本周」会把未来日期的事项整条藏起来（只有「全部」看得到），
-  // 用户会以为待办丢了；这也是「今天」成为默认视图却经常空着的原因。
+  // 逾期未完成：结束时间已经过去却还没勾掉的，今天/本周都放行。
+  // 这类事项本来只会留在过去那一周的范围里，等于自动从视野里消失（旧账被藏起来），
+  // 所以不按日期过滤，一律带出来提醒处理。
+  // 注意不能再放行「未到期」的未来事项：那会让明天、下周、明年的事项全涌进「今天」。
   if ((t.status || 0) === 0 && t.due_at) {
     const dueTime = parseYmdHms(t.due_at);
-    if (dueTime && dueTime.getTime() > Date.now()) return true;
+    if (dueTime && dueTime.getTime() < Date.now()) return true;
   }
   return false;
 }
