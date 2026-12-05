@@ -1461,7 +1461,7 @@ async function renderSettings() {
   const closeAction = closeActionRaw || 'tray';
   const remindStay = remindStayRaw || 'sticky';
   const bkKeep = backupInfo.keep || 30;
-  const bkKeepDesc = '备份保留多久，过期的自动清理';
+  const bkKeepDesc = '每天检查一次，超过保留时长的自动备份会被删除';
   const bkDirDesc = backupInfo.dir
     ? `<span class="bk-path">${esc(backupInfo.dir)}</span>`
     : '自动备份文件保存的位置';

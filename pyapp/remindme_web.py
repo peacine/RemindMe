@@ -1142,6 +1142,8 @@ class Api:
             _log(f"拖动窗口失败: {e}")
         finally:
             _DRAG_STATE["active"] = False
+            # 拖动结束后把新位置记下来，下次启动原样还原
+            save_window_rect(hwnd)
 
     def win_start_resize(self, edge):
         """四角缩放：按下角落热区后由后台线程轮询光标改窗口大小。
@@ -1195,6 +1197,8 @@ class Api:
             _log(f"缩放窗口失败: {e}")
         finally:
             _RESIZE_STATE["active"] = False
+            # 缩放结束后把新尺寸记下来，下次启动原样还原
+            save_window_rect(hwnd)
 
     def win_is_max(self):
         try:
@@ -1420,10 +1424,12 @@ class Api:
         """设置备份保留时长：7 ~ 180 天，越界自动收敛。返回生效的天数。"""
         value = clamp_backup_keep_days(days)
         s = load_settings(); s["backup_keep_days"] = value; save_settings(s)
-        # 改小保留时长后立刻清一次旧文件，用户不用等下一次备份才看到效果
+        # 改小保留时长后立刻清一次旧文件，用户不用等第二天的例行检查才看到效果
         backup_dir = self._normalize_dir(s.get("backup_dir", ""))
         if s.get("auto_backup") and backup_dir and os.path.isdir(backup_dir):
             self._prune_backups(backup_dir, value)
+            s["backup_prune_day"] = datetime.now().strftime("%Y-%m-%d")
+            save_settings(s)
         return value
 
     def get_backup_info(self):
@@ -1486,10 +1492,34 @@ class Api:
             _log(f"已清理 {removed} 份超过 {keep_days} 天的备份")
         return removed
 
+    def prune_backups_daily(self):
+        """备份保留：每天检测一次，删除超过保留时长的旧备份。
+
+        由 auto_backup_loop 每 60 秒调用，用 settings.json 的 backup_prune_day
+        （YYYY-MM-DD）保证一天只跑一次；程序关着的那几天，下次启动后 1 分钟内会补一次。
+        只有真的跨天才会去列目录，不会每小时备份时都扫一遍。
+        """
+        s = load_settings()
+        if not s.get("auto_backup"):
+            return 0
+        backup_dir = self._normalize_dir(s.get("backup_dir", ""))
+        if not backup_dir or not os.path.isdir(backup_dir):
+            return 0
+        today = datetime.now().strftime("%Y-%m-%d")
+        if s.get("backup_prune_day") == today:
+            return 0
+        keep = clamp_backup_keep_days(s.get("backup_keep_days", s.get("backup_interval_days")))
+        removed = self._prune_backups(backup_dir, keep)
+        # 无论这次删掉几份都记为「今天已检查」，避免目录不可写时每 60 秒重试刷日志
+        s["backup_prune_day"] = today
+        save_settings(s)
+        _log(f"每日清理备份：保留 {keep} 天，删除 {removed} 份")
+        return removed
+
     def auto_backup_tick(self):
         """每小时备份一次：由定时线程每 60 秒调用。
         同一小时只备一份（按 last_backup 的小时判断）；没成功时同一小时不再重试，
-        避免目录不可写时每 60 秒刷日志。备份完成后按保留时长清理旧文件。"""
+        避免目录不可写时每 60 秒刷日志。过期备份的清理走 prune_backups_daily（每天一次）。"""
         s = load_settings()
         if not s.get("auto_backup"):
             return
@@ -1510,14 +1540,12 @@ class Api:
             return  # 本小时已尝试过（失败时不要每分钟重试）
         s["backup_last_try"] = hour_stamp
         save_settings(s)
-        keep = clamp_backup_keep_days(s.get("backup_keep_days", s.get("backup_interval_days")))
         try:
             path = os.path.join(backup_dir, f"RemindMe备份_{now:%Y%m%d_%H%M}.db")
             shutil.copy2(DB_PATH, path)
             s["last_backup"] = now.strftime("%Y-%m-%d %H:%M")
             save_settings(s)
             _log(f"自动备份成功：{path}")
-            self._prune_backups(backup_dir, keep)
         except Exception as e:
             _log(f"自动备份失败：{e}")
 
@@ -1878,11 +1906,13 @@ class App:
 
     def auto_backup_loop(self):
         """每 60 秒调用一次 auto_backup_tick：本小时还没备份过就备一份。
-        启动时会立刻检查一次，所以关着程序的这些小时，一开机就补上。"""
+        启动时会立刻检查一次，所以关着程序的这些小时，一开机就补上。
+        过期备份的删除由 prune_backups_daily 负责，每天只跑一次。"""
         api = Api(self)
         while self.running:
             try:
                 api.auto_backup_tick()
+                api.prune_backups_daily()
             except Exception as e:
                 _log(f"自动备份循环异常：{e}")
             time.sleep(60)
@@ -1898,8 +1928,76 @@ class _MONITORINFO(ctypes.Structure):
                 ("dwFlags", ctypes.c_ulong)]
 
 
+def _rect_list(value):
+    """把 settings.json 里的 win_rect 规整成 (x, y, w, h) 物理像素；不合法返回 None。"""
+    try:
+        vals = [int(round(float(v))) for v in value]
+    except Exception:
+        return None
+    if len(vals) != 4 or vals[2] < 240 or vals[3] < 160:
+        return None
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _fit_saved_rect(rect, min_w, min_h):
+    """把记忆的窗口矩形夹进它所在显示器的工作区。
+
+    换过分辨率、改过缩放、或那块显示器已经拔掉时，原样摆过去可能整窗落在屏幕外，
+    这里按「至少 160px 宽 + 标题栏在屏内」夹一次；连中心点都不在任何显示器上就
+    返回 None，让调用方回落到默认的「工作区一半并居中」。
+    """
+    u = ctypes.windll.user32
+    x, y, w, h = rect
+    u.MonitorFromPoint.restype = ctypes.c_void_p
+    u.MonitorFromPoint.argtypes = [ctypes.wintypes.POINT, ctypes.c_ulong]
+    pt = ctypes.wintypes.POINT(x + w // 2, y + h // 2)
+    mon = u.MonitorFromPoint(pt, 0)  # MONITOR_DEFAULTTONULL：不在任何屏上就返回 0
+    if not mon:
+        return None
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(mi)
+    if not u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+        return None
+    wa = mi.rcWork
+    aw, ah = wa.right - wa.left, wa.bottom - wa.top
+    w = max(min(w, aw), min(min_w, aw))
+    h = max(min(h, ah), min(min_h, ah))
+    x = max(wa.left - w + 160, min(x, wa.right - 160))
+    y = max(wa.top, min(y, wa.bottom - 80))
+    return (x, y, w, h)
+
+
+def save_window_rect(hwnd=None, force=False):
+    """把当前窗口的位置和大小记进 settings.json（win_rect，物理像素）。
+
+    最大化 / 最小化时不记录：否则下次会还原成一个「铺满屏幕的浮动窗口」。
+    位置没变（2px 容差内）就不写盘，避免后台监听每 250ms 刷一次文件。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        hwnd = hwnd or _hwnd_by_title()
+        if not hwnd:
+            return False
+        u = ctypes.windll.user32
+        if u.IsIconic(ctypes.c_void_p(hwnd)) or u.IsZoomed(ctypes.c_void_p(hwnd)):
+            return False
+        rect = tuple(int(v) for v in _win_rect(hwnd))
+        s = load_settings()
+        old = _rect_list(s.get("win_rect"))
+        if (not force) and old and all(abs(a - b) <= 2 for a, b in zip(old, rect)):
+            return False
+        s["win_rect"] = list(rect)
+        save_settings(s)
+        _log(f"记录窗口位置：{rect}")
+        return True
+    except Exception as e:
+        _log(f"记录窗口位置失败：{e}")
+        return False
+
+
 def apply_default_window_size(window=None):
-    """把主窗口精确摆成「屏幕工作区的一半」并居中。
+    """摆主窗口：有记忆就还原上次的位置和大小，没有就「工作区一半并居中」。
 
     create_window 的 width/height 会经过 WinForms 的 DPI 换算，实测比请求值小一截
     （150% 缩放下宽少 22、高少 56 物理像素），所以窗口一显示就按物理像素再摆一次。
@@ -1913,6 +2011,22 @@ def apply_default_window_size(window=None):
             return
         u = ctypes.windll.user32
         h = ctypes.c_void_p(hwnd)
+        try:
+            dpi = u.GetDpiForWindow(h) or 96
+        except Exception:
+            dpi = 96
+        # 先看有没有上次的窗口矩形：用户拖过就按他的摆，显示器没了才回落默认值
+        saved = _rect_list(load_settings().get("win_rect"))
+        if saved:
+            rect = _fit_saved_rect(saved,
+                                   max(int(MIN_WIN_W * dpi / 96), 320),
+                                   max(int(MIN_WIN_H * dpi / 96), 240))
+            if rect:
+                u.SetWindowPos(h, None, rect[0], rect[1], rect[2], rect[3],
+                               0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
+                _log(f"还原窗口位置：{rect}")
+                return
+            _log(f"记忆的窗口位置 {saved} 不在任何显示器上，回落到默认尺寸")
         u.MonitorFromWindow.restype = ctypes.c_void_p
         u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         mon = u.MonitorFromWindow(h, 2)  # MONITOR_DEFAULTTONEAREST
@@ -2218,6 +2332,9 @@ def start_work_area_watcher(window, interval=0.25):
         last_area = None
         failed_area = None  # 已经试过但没摆正的目标，避免每秒重复折腾
         mismatch = 0        # 连续几次发现没对齐：要连续 2 次才动手，避开拖动中的瞬时位置
+        saved_rect = _rect_list(load_settings().get("win_rect"))
+        cand_rect = None    # 候选矩形：连续 4 次（约 1 秒）不变才认为用户停手了
+        cand_count = 0
         while True:
             time.sleep(interval)
             try:
@@ -2244,6 +2361,21 @@ def start_work_area_watcher(window, interval=0.25):
                     continue
                 if not u.IsZoomed(ctypes.c_void_p(hwnd)):
                     mismatch = 0
+                    # 非最大化时顺手记录窗口矩形：pywebview 自己处理的标题栏拖动、
+                    # Win+方向键吸附都会走这里，连续 4 次位置不变（约 1 秒）才写盘，
+                    # 拖动过程中不落盘，也就不会把半路的位置存进去
+                    if _DRAG_STATE.get("active") or _RESIZE_STATE.get("active"):
+                        cand_rect, cand_count = None, 0
+                    else:
+                        cur = _win_rect(hwnd)
+                        if cand_rect == cur:
+                            cand_count += 1
+                        else:
+                            cand_rect, cand_count = cur, 1
+                        if cand_count == 4 and (saved_rect is None or
+                                                any(abs(a - b) > 2 for a, b in zip(saved_rect, cur))):
+                            save_window_rect(hwnd)
+                            saved_rect = tuple(int(v) for v in cur)
                     continue  # 非最大化状态，下次最大化时按新工作区算
                 # 用户正在拖动 / 缩放：位置每帧都在变，绝不能插手，否则两边抢位置会闪屏
                 if _DRAG_STATE.get("active") or _in_move_size_loop(hwnd):
@@ -2303,6 +2435,8 @@ def main():
     # 点 X 时按设置决定：默认隐藏到托盘，或真正退出。
     # pywebview 约定：closing 回调返回 False 才取消关闭（True 表示继续关闭）。
     def on_closing():
+        # 关窗口前先记下当前位置和大小（最大化时这个函数内部会跳过，保留上次浮动矩形）
+        save_window_rect()
         try:
             close_action = load_settings().get("close_action", "tray")
         except Exception:
