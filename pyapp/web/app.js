@@ -128,7 +128,15 @@ function inScope(t, range = currentScopeRange()) {
   else itemTo = new Date(8640000000000000);
   // 未设开始时间的待办：开始无限早，只要区间与视图相交就会命中；
   // 但若只有 due 且在视图之前，则不应落入——区间相交判断已覆盖该情况。
-  return itemFrom < to && itemTo > from;
+  if (itemFrom < to && itemTo > from) return true;
+  // 补一条：未完成、且结束时间还没到的事项，即使起点在本视图之后也要展示。
+  // 否则「今天/本周」会把未来日期的事项整条藏起来（只有「全部」看得到），
+  // 用户会以为待办丢了；这也是「今天」成为默认视图却经常空着的原因。
+  if ((t.status || 0) === 0 && t.due_at) {
+    const dueTime = parseYmdHms(t.due_at);
+    if (dueTime && dueTime.getTime() > Date.now()) return true;
+  }
+  return false;
 }
 
 $('fab').addEventListener('click', () => openEdit(null));
@@ -630,6 +638,11 @@ function ymd(d) { return `${d.getFullYear()}-${pad2(d.getMonth()+1)}-${pad2(d.ge
 function parseYmd(s) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((s || '').trim());
   return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+}
+// 带时分的完整时间（结束时间用于判断「还没到期」），拿不到时分时按 00:00 算
+function parseYmdHms(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/.exec((s || '').trim());
+  return m ? new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)) : null;
 }
 function setDateButton(target, value) {
   const btn = $(target === 'start' ? 'fStartDate' : 'fEndDate');
