@@ -1454,11 +1454,27 @@ class Api:
             return str(path)
 
     def choose_backup_dir(self):
-        """弹出文件夹选择框，返回选中的目录；取消返回空串。"""
+        """弹出文件夹选择框，返回选中的目录；取消返回空串。
+
+        注意：用户点「取消」/关掉对话框时 create_file_dialog 返回 None，
+        这跟「对话框根本没能弹出来」返回值一样。所以回退重试只能看
+        「是否真的调用过对话框」，不能看返回值是不是 None，
+        否则取消之后会再弹一次（用户报的 bug）。
+        """
         window = webview.windows[0]
+        state = {"shown": False}
+
         def show():
-            return window.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=False)
+            # 先置位再调用：万一对话框内部抛异常，也算已经弹过，不再重试
+            state["shown"] = True
+            try:
+                return window.create_file_dialog(webview.FOLDER_DIALOG, allow_multiple=False)
+            except Exception as e:
+                _log(f"选择备份目录对话框异常: {e}")
+                return None
+
         result = None
+        dispatched = False
         try:
             native = window.native
             if native.InvokeRequired:
@@ -1466,9 +1482,10 @@ class Api:
                 result = native.Invoke(Func[Object](show))
             else:
                 result = show()
+            dispatched = True
         except Exception as e:
-            _log(f"选择备份目录 UI 线程调度失败，回退直接调用: {e}")
-        if result is None:
+            _log(f"选择备份目录 UI 线程调度失败: {e}")
+        if not dispatched and not state["shown"]:
             try:
                 result = show()
             except Exception as e:
