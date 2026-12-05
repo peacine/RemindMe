@@ -2086,51 +2086,92 @@ def save_window_rect(hwnd=None, force=False):
         return False
 
 
-def apply_default_window_size(window=None):
-    """摆主窗口：有记忆就还原上次的位置和大小，没有就「工作区 3/4 并居中」。
+def _target_window_rect(hwnd):
+    """算出主窗口该摆的物理矩形 (x, y, w, h)，拿不到显示器信息时返回 None。
 
-    create_window 的 width/height 会经过 WinForms 的 DPI 换算，实测比请求值小一截
-    （150% 缩放下宽少 22、高少 56 物理像素），所以窗口一显示就按物理像素再摆一次。
-    用窗口所在那块屏的工作区，多显示器、任务栏换边都不会压到任务栏。
+    有 win_rect 记忆就按上次的位置（越界时夹回可见区域）；没有就按窗口所在显示器
+    工作区的 3/4 居中。窗口第一次显示前和 shown 之后都用这一份口径，两处必须一致，
+    否则先出现再被挪走，用户看到的就是「打开时闪一下」。
     """
+    u = ctypes.windll.user32
+    try:
+        dpi = u.GetDpiForWindow(ctypes.c_void_p(hwnd)) or 96
+    except Exception:
+        dpi = 96
+    saved = _rect_list(load_settings().get("win_rect"))
+    if saved:
+        rect = _fit_saved_rect(saved,
+                               max(int(MIN_WIN_W * dpi / 96), 320),
+                               max(int(MIN_WIN_H * dpi / 96), 240))
+        if rect:
+            return rect
+        _log(f"记忆的窗口位置 {saved} 不在任何显示器上，回落到默认尺寸")
+    wa = _monitor_work_area(hwnd)
+    if not wa:
+        return None
+    aw, ah = wa[2], wa[3]
+    w, hh = aw * 3 // 4, ah * 3 // 4
+    x = wa[0] + (aw - w) // 2
+    y = wa[1] + (ah - hh) // 2
+    _log(f"默认窗口尺寸：工作区 {aw}x{ah} → 窗口 {w}x{hh} @({x},{y})")
+    return (x, y, w, hh)
+
+
+def _place_window(hwnd, rect, why):
+    """把窗口摆到 rect；已经在容差内就不动，避免同一位置反复 SetWindowPos 引起闪烁。"""
+    try:
+        cur = _win_rect(hwnd)
+        if all(abs(a - b) <= 2 for a, b in zip(cur, rect)):
+            return False
+        ctypes.windll.user32.SetWindowPos(
+            ctypes.c_void_p(hwnd), None, rect[0], rect[1], rect[2], rect[3],
+            0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
+        _log(f"{why}：{cur} → {rect}")
+        return True
+    except Exception as e:
+        _log(f"{why}失败：{e}")
+        return False
+
+
+def apply_window_geometry_before_show(window):
+    """窗口第一次显示之前就摆好位置和大小。
+
+    pywebview 的 before_show 是同步事件，在 BrowserForm 构造完成、Show() 之前触发，
+    此时 native 和 HWND 都已存在。不这么做的话窗口会先以 create_window 的默认矩形
+    （CenterScreen + DPI 换算误差）显示一帧，再被 shown 里的摆正挪到目标位置——就是
+    用户看到的那下闪。此外必须先把 StartPosition 改成 Manual，否则 Show() 里的
+    CenterScreen 会再把位置算一遍、覆盖刚摆好的坐标。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        hwnd = _window_hwnd(window)
+        if not hwnd:
+            return
+        try:
+            from System.Windows.Forms import FormStartPosition
+            window.native.StartPosition = FormStartPosition.Manual
+        except Exception as e:
+            _log(f"设置窗口初始位置模式失败（继续摆正）：{e}")
+        rect = _target_window_rect(hwnd)
+        if rect:
+            visible = bool(ctypes.windll.user32.IsWindowVisible(ctypes.c_void_p(hwnd)))
+            _place_window(hwnd, rect, f"显示前摆正窗口(visible={int(visible)})")
+    except Exception as e:
+        _log(f"显示前摆正窗口失败：{e}")
+
+
+def apply_default_window_size(window=None):
+    """shown 之后的兜底：按同一份口径再摆一次（多屏 / DPI 变化 / 记忆越界时纠正）。"""
     if sys.platform != "win32":
         return
     try:
         hwnd = _window_hwnd(window) if window is not None else _hwnd_by_title()
         if not hwnd:
             return
-        u = ctypes.windll.user32
-        h = ctypes.c_void_p(hwnd)
-        try:
-            dpi = u.GetDpiForWindow(h) or 96
-        except Exception:
-            dpi = 96
-        # 先看有没有上次的窗口矩形：用户拖过就按他的摆，显示器没了才回落默认值
-        saved = _rect_list(load_settings().get("win_rect"))
-        if saved:
-            rect = _fit_saved_rect(saved,
-                                   max(int(MIN_WIN_W * dpi / 96), 320),
-                                   max(int(MIN_WIN_H * dpi / 96), 240))
-            if rect:
-                u.SetWindowPos(h, None, rect[0], rect[1], rect[2], rect[3],
-                               0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
-                _log(f"还原窗口位置：{rect}")
-                return
-            _log(f"记忆的窗口位置 {saved} 不在任何显示器上，回落到默认尺寸")
-        u.MonitorFromWindow.restype = ctypes.c_void_p
-        u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-        mon = u.MonitorFromWindow(h, 2)  # MONITOR_DEFAULTTONEAREST
-        mi = _MONITORINFO()
-        mi.cbSize = ctypes.sizeof(mi)
-        if not u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
-            return
-        wa = mi.rcWork
-        aw, ah = wa.right - wa.left, wa.bottom - wa.top
-        w, hh = aw * 3 // 4, ah * 3 // 4
-        x = wa.left + (aw - w) // 2
-        y = wa.top + (ah - hh) // 2
-        u.SetWindowPos(h, None, x, y, w, hh, 0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
-        _log(f"默认窗口尺寸：工作区 {aw}x{ah} → 窗口 {w}x{hh} @({x},{y})")
+        rect = _target_window_rect(hwnd)
+        if rect:
+            _place_window(hwnd, rect, "显示后校准窗口")
     except Exception as e:
         _log(f"设置默认窗口尺寸失败：{e}")
 
@@ -2512,7 +2553,11 @@ def main():
         width=win_w, height=win_h, min_size=(MIN_WIN_W, MIN_WIN_H),
         background_color="#F3F3F3", text_select=False,
         frameless=True, easy_drag=False)
-    # 首次打开时的尺寸：屏幕工作区的 3/4 并居中（必须在窗口显示后按物理像素摆，见函数内说明）
+    # 窗口第一次显示之前就摆好位置/尺寸、关掉 Mica：否则会先以默认矩形和带 Mica 的
+    # 底色显示一帧，再被 shown 里的回调挪走/改色，视觉上就是「打开时闪一下」
+    app.window.events.before_show += apply_window_geometry_before_show
+    app.window.events.before_show += prepare_frameless
+    # 打开时的尺寸：屏幕工作区的 3/4 并居中（必须在窗口显示后按物理像素摆，见函数内说明）
     app.window.events.shown += apply_default_window_size
     # 自绘标题栏：窗口显示后关闭 Mica，保证标题栏与侧边栏颜色一致。
     app.window.events.shown += prepare_frameless
