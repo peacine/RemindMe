@@ -695,8 +695,15 @@ class Database:
             self._rebuild(c, t["id"], start, due, before)
 
     def _rebuild(self, c, tid, start, due, before):
-        """每个待办默认两条提醒：开始时间(start) + 结束时间(due，应用提前提醒)。"""
+        """每个待办默认两条提醒：开始时间(start) + 结束时间(due，应用提前提醒)。
+
+        「进行中」的待办不再安排任何提醒：编辑、推迟等路径都会走到这里重建提醒，
+        若照常重建，点了「进行中」之后又会重新弹出来。
+        """
         c.execute("DELETE FROM reminders WHERE todo_id=?", (tid,))
+        row = c.execute("SELECT in_progress FROM todos WHERE id=?", (tid,)).fetchone()
+        if row and (row["in_progress"] or 0):
+            return
         now = datetime.now()
         # 开始提醒：仅在开始时间尚未到时安排，避免与到期提醒同时立刻弹出
         if start and start > now:
@@ -802,31 +809,25 @@ class Database:
             c.execute("UPDATE todos SET complete_notes=? WHERE id=?", (notes or "", tid))
 
     def set_in_progress(self, tid, value=True, rid=None):
-        """进入进行中：开始提醒不再弹，到期提醒改到真正的结束时间再弹一次。
+        """进入进行中：这条待办本次不再弹任何提醒（开始 / 结束 / 催办全部作废）。
 
-        rid 为当前弹窗对应的提醒（提醒循环已先把它标记为已触发）：
-        若它是「提前提醒」先弹的到期提醒，这里会重新排到 due_at，
-        避免点了「进行中」后结束时间反而不再提醒。
+        「进行中」的语义就是「我已经在做了，别再催」。以前这里会把到期提醒重排到
+        结束时间再弹一次，于是点完「进行中」过一会儿又弹（每天重复的待办尤其明显：
+        开始提醒 → 进行中 → 结束提醒再弹一次）。提前提醒先弹出的那次更糟，重排后
+        等于同一条提醒弹两遍。现在一律标记为已触发。
+
+        取消「进行中」时按当前起止时间重建提醒，并恢复每日催办。
         """
         with self.conn() as c:
             c.execute("UPDATE todos SET in_progress=? WHERE id=?", (1 if value else 0, tid))
             if value:
-                # 进行中后不再需要开始提醒，也不用每天催办
-                c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind IN ('start','nag') AND is_triggered=0", (tid,))
-                row = c.execute("SELECT due_at FROM todos WHERE id=?", (tid,)).fetchone()
-                due = self._dt(row["due_at"]) if row else None
-                now = datetime.now()
-                if due and due > now:
-                    # 结束时间未到：保留唯一一条到期提醒，并在结束时间准点弹出
-                    cur = c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE todo_id=? AND kind='due'",
-                                    (self._ts(due), tid))
-                    if cur.rowcount == 0:  # 旧数据可能没有到期提醒，补一条
-                        c.execute("INSERT INTO reminders(todo_id,fire_at,kind) VALUES(?,?,'due')",
-                                  (tid, self._ts(due)))
-                else:
-                    # 结束时间已过（或没有结束时间）：不再重复弹出
-                    c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='due'", (tid,))
-        # 取消「开始中」后，若仍处于「开始日期已过」的状态，恢复每日催办
+                c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND is_triggered=0", (tid,))
+            else:
+                row = c.execute("SELECT start_at,due_at,remind_before FROM todos WHERE id=?", (tid,)).fetchone()
+                if row:
+                    self._rebuild(c, tid, self._dt(row["start_at"]), self._dt(row["due_at"]),
+                                  row["remind_before"] or 0)
+        # 取消「进行中」后，若仍处于「开始日期已过」的状态，恢复每日催办
         if not value:
             self.ensure_nags()
 
@@ -879,6 +880,7 @@ class Database:
             rows = c.execute("""SELECT r.id rid, r.snooze_count, r.kind rkind, t.*
                 FROM reminders r JOIN todos t ON t.id=r.todo_id
                 WHERE r.is_triggered=0 AND r.fire_at<=? AND t.is_archived=0
+                  AND COALESCE(t.in_progress,0)=0
                 ORDER BY CASE r.kind WHEN 'nag' THEN 1 ELSE 0 END, r.fire_at""",
                 (now,)).fetchall()
         return [dict(r) for r in rows]
@@ -1118,6 +1120,12 @@ class Api:
 
     def set_in_progress(self, tid, value=True, rid=None):
         self._db.set_in_progress(tid, value, rid)
+        if value:
+            # 队列里可能还压着同一条待办的其它提醒（开始/结束提醒同一轮到期），一并丢掉
+            try:
+                self._app.drop_queued_reminders(tid)
+            except Exception as e:
+                _log("丢弃队列提醒失败：%s" % e)
         # 同理：提醒浮窗里点「进行中」，主窗口要立刻看到状态变化
         self._refresh_main()
 
@@ -2071,6 +2079,20 @@ class App:
         with self._reminder_lock:
             self._reminder_showing = False
         self.show_next_reminder()
+
+    def drop_queued_reminders(self, tid):
+        """丢掉队列里属于同一条待办的提醒。
+
+        提醒循环会把同一轮里到期的提醒一次性全塞进队列，开始/结束提醒同时到期时
+        同一条待办会排两条；点了「进行中」后第二条必须一起丢掉，否则刚关窗又弹一个。
+        """
+        with self._reminder_lock:
+            keep = [p for p in self._reminder_queue if p.get("id") != tid]
+            dropped = len(self._reminder_queue) - len(keep)
+            self._reminder_queue[:] = keep
+        if dropped:
+            _log("已点进行中：丢弃队列中同一条待办的 %d 条提醒" % dropped)
+        return dropped
 
     def auto_backup_loop(self):
         """每 60 秒调用一次 auto_backup_tick：本小时还没备份过就备一份。

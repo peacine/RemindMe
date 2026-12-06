@@ -1362,8 +1362,8 @@ $('remindProgress').addEventListener('click', async () => {
   clearTimeout(state.remindHideTimer);
   $('remindOverlay').classList.remove('show');
   state.remindData = null; // 先清状态，避免连点重复操作
-  // 后端会把开始提醒关掉，并把到期提醒重排到结束时间；这里不能再 mark_triggered，
-  // 否则提前弹出的到期提醒会被一并取消，到结束时间就不提醒了。
+  // 后端会把这条待办剩下的提醒（开始 / 结束 / 催办）全部作废，并丢掉队列里同一条的其它提醒；
+  // 这里不能再 mark_triggered，否则提前弹出的到期提醒会被一并取消的逻辑就反了。
   await pywebview.api.set_in_progress(tid, true, rid);
   render();
 });
