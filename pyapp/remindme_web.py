@@ -160,6 +160,101 @@ def save_settings(s):
     except Exception:
         pass
 
+# ---------------- 免打扰时段 ----------------
+# settings.json:
+#   dnd_enabled     是否开启（默认关）
+#   dnd_start/end   "HH:MM"，支持跨零点（如 22:00 → 08:00）
+# 到期提醒落在时段内时不弹窗、不通知，直接把 fire_at 挪到时段结束时刻；
+# 时段一结束，这些提醒就按正常流程弹出（唤醒合并也会把它们收进摘要）。
+DND_DEFAULT_START = "22:00"
+DND_DEFAULT_END = "08:00"
+
+def _norm_hhmm(value, default):
+    m = re.match(r"^(\d{1,2}):(\d{2})$", str(value or "").strip())
+    if not m:
+        return default
+    h, minute = int(m.group(1)), int(m.group(2))
+    if h > 23 or minute > 59:
+        return default
+    return "%02d:%02d" % (h, minute)
+
+def dnd_config(s=None):
+    s = s if s is not None else load_settings()
+    if not s.get("dnd_enabled"):
+        return None
+    start = _norm_hhmm(s.get("dnd_start"), DND_DEFAULT_START)
+    end = _norm_hhmm(s.get("dnd_end"), DND_DEFAULT_END)
+    if start == end:                      # 起止相同视为未配置，避免死循环推迟
+        return None
+    return (start, end)
+
+def in_dnd(now=None, s=None):
+    cfg = dnd_config(s)
+    if not cfg:
+        return False
+    cur = (now or datetime.now()).strftime("%H:%M")
+    start, end = cfg
+    return (start <= cur < end) if start < end else (cur >= start or cur < end)
+
+def dnd_end_datetime(now=None, s=None):
+    """下一次免打扰结束的绝对时间；未开启返回 None。"""
+    cfg = dnd_config(s)
+    if not cfg:
+        return None
+    now = now or datetime.now()
+    h, m = [int(x) for x in cfg[1].split(":")]
+    end = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if end <= now:
+        end += timedelta(days=1)
+    return end
+
+# ---------------- 提醒提示音 ----------------
+# 用内存里合成的短促双音（不依赖任何音频文件），默认开启，可在设置里关掉。
+_CHIME_WAV = None
+
+def _chime_wav():
+    global _CHIME_WAV
+    if _CHIME_WAV is not None:
+        return _CHIME_WAV
+    try:
+        import io, math, struct, wave
+        rate = 22050
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            frames = bytearray()
+            # 两个短音，带淡入淡出，避免"嗒"的爆音
+            for freq, dur in ((784.0, 0.11), (1046.5, 0.18)):
+                for i in range(int(rate * dur)):
+                    t = i / rate
+                    env = min(1.0, i / (rate * 0.012), (rate * dur - i) / (rate * 0.045))
+                    v = int(9000 * env * math.sin(2 * math.pi * freq * t))
+                    frames += struct.pack("<h", v)
+            w.writeframes(bytes(frames))
+        _CHIME_WAV = buf.getvalue()
+    except Exception as e:
+        _log("合成提示音失败: %s" % e)
+        _CHIME_WAV = b""
+    return _CHIME_WAV
+
+def play_chime():
+    if sys.platform != "win32":
+        return
+    data = _chime_wav()
+    if not data:
+        return
+    # 这台机器上 winsound 的 SND_MEMORY + SND_ASYNC 会报「Cannot play asynchronously
+    # from memory」，改用同步内存播放并放到短线程里，既不阻塞提醒流程也不落临时文件。
+    def _play():
+        try:
+            import winsound
+            winsound.PlaySound(data, winsound.SND_MEMORY)
+        except Exception as e:
+            _log("播放提示音失败: %s" % e)
+    threading.Thread(target=_play, daemon=True).start()
+
 # ---------------- 自动备份 ----------------
 # 频率固定：每小时备份一次（同一小时只留一份），不提供配置。
 # 可配置的是**备份保留时长**，存 settings.json 的 backup_keep_days（单位：天）：
@@ -328,6 +423,7 @@ class Database:
                 FOREIGN KEY(todo_id) REFERENCES todos(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS ix_rem ON reminders(is_triggered, fire_at);
+            CREATE INDEX IF NOT EXISTS ix_rem_todo_kind ON reminders(todo_id, kind);
             CREATE INDEX IF NOT EXISTS ix_todos ON todos(is_archived, completed_at);
             """)
             # 兼容旧库：1.0 版没有 start_at 列
@@ -347,6 +443,9 @@ class Database:
             rcols = {row[1] for row in c.execute("PRAGMA table_info(reminders)")}
             if "kind" not in rcols:
                 c.execute("ALTER TABLE reminders ADD COLUMN kind TEXT DEFAULT 'due'")
+            # 催办次数：每弹一次 +1，提醒窗里显示「已催办 N 次」
+            if "nag_count" not in rcols:
+                c.execute("ALTER TABLE reminders ADD COLUMN nag_count INTEGER DEFAULT 0")
             # 清理历史重复：同一条重复待办只允许一份未完成项（同标题+规则+配置+结束时间）。
             # 旧版 complete 没有幂等保护，连点多下就会多生成一条，之后每天只消化一条、越积越多。
             if "repeat_rule" in cols:
@@ -700,6 +799,10 @@ class Database:
         「进行中」的待办不再安排任何提醒：编辑、推迟等路径都会走到这里重建提醒，
         若照常重建，点了「进行中」之后又会重新弹出来。
         """
+        # 重建前先记住催办次数，避免编辑 / 取消进行中时计数被清零
+        prev_nag = c.execute(
+            "SELECT fire_at,nag_count,is_triggered FROM reminders WHERE todo_id=? AND kind='nag'",
+            (tid,)).fetchone()
         c.execute("DELETE FROM reminders WHERE todo_id=?", (tid,))
         row = c.execute("SELECT in_progress FROM todos WHERE id=?", (tid,)).fetchone()
         if row and (row["in_progress"] or 0):
@@ -716,6 +819,11 @@ class Database:
                 fire = now
             c.execute("INSERT INTO reminders(todo_id,fire_at,kind) VALUES(?,?,?)",
                       (tid, self._ts(fire), 'due'))
+        if prev_nag:
+            # 未触发的催办保留原计划时间；已经弹过的按今天重新排，取消进行中后当天就能恢复催办
+            fire = prev_nag["fire_at"] if not prev_nag["is_triggered"] else self._ts(self._nag_fire_at(now))
+            c.execute("INSERT INTO reminders(todo_id,fire_at,kind,nag_count) VALUES(?,?,'nag',?)",
+                      (tid, fire, prev_nag["nag_count"] or 0))
 
     def delete(self, tid):
         with self.conn() as c:
@@ -846,26 +954,30 @@ class Database:
     def ensure_nags(self):
         """给「开始时间已过、仍未开始、未归档」的待办补一条催办提醒。
 
-        排除「今天新建且今天开始」的事项：刚建完就开始计时，立刻弹催办只会打扰；
-        这类事项从次日起才进入催办。提醒时间为今天 09:00，若已经过了 09:00
-        会立刻弹（下次轮询内），否则等到 09:00；弹过之后由 advance_nag 推到次日。
+        不再排除当天新建的事项：用户明确要求「刚创建时开始时间就在当前时间之前，
+        建好后立刻提醒」。提醒时间为今天 09:00；已经过了 09:00 就会在下一次轮询
+        （或新建后的立即检查）弹出，弹过之后由 advance_nag 推到次日 09:00。
+        未触发的催办只保留一条，保证每天最多弹一次。
         """
         now = datetime.now()
         now_s = self._ts(now)
-        today = now_s[:10]
         fire = self._ts(self._nag_fire_at(now))
         with self.conn() as c:
-            rows = c.execute("""SELECT t.id FROM todos t
+            # 一次查询同时取待补催办的 todo 和它已有的最大催办次数，
+            # 避免每命中一条就再查一次 reminders（轮询每 10 秒一次，积少成多）。
+            rows = c.execute("""SELECT t.id,
+                    COALESCE((SELECT MAX(r2.nag_count) FROM reminders r2
+                              WHERE r2.todo_id=t.id AND r2.kind='nag'), 0) AS prev_nag
+                FROM todos t
                 WHERE t.is_archived=0 AND t.status=0 AND t.in_progress=0
                   AND t.start_at IS NOT NULL AND t.start_at<>'' AND t.start_at<=?
-                  AND (substr(t.start_at,1,10) < ?
-                       OR substr(COALESCE(t.created_at,''),1,10) < ?)
                   AND NOT EXISTS (SELECT 1 FROM reminders r
                                   WHERE r.todo_id=t.id AND r.kind='nag' AND r.is_triggered=0)""",
-                (now_s, today, today)).fetchall()
+                (now_s,)).fetchall()
             for row in rows:
-                c.execute("INSERT INTO reminders(todo_id,fire_at,kind) VALUES(?,?,'nag')",
-                          (row["id"], fire))
+                # 若旧催办被编辑/重建时删掉，次数延续，不从 0 重新开始
+                c.execute("INSERT INTO reminders(todo_id,fire_at,kind,nag_count) VALUES(?,?,'nag',?)",
+                          (row["id"], fire, row["prev_nag"]))
         return len(rows)
 
     def advance_nag(self, rid):
@@ -874,10 +986,16 @@ class Database:
         with self.conn() as c:
             c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE id=?", (fire, rid))
 
+    def bump_nag(self, rid):
+        """催办实际弹出一次，计数 +1（关闭/推迟不重复计数）。"""
+        with self.conn() as c:
+            c.execute("UPDATE reminders SET nag_count=COALESCE(nag_count,0)+1 WHERE id=?", (rid,))
+
     def due_reminders(self):
         now = self._ts(datetime.now())
         with self.conn() as c:
-            rows = c.execute("""SELECT r.id rid, r.snooze_count, r.kind rkind, t.*
+            rows = c.execute("""SELECT r.id rid, r.snooze_count, r.kind rkind,
+                       COALESCE(r.nag_count,0) nag_count, t.*
                 FROM reminders r JOIN todos t ON t.id=r.todo_id
                 WHERE r.is_triggered=0 AND r.fire_at<=? AND t.is_archived=0
                   AND COALESCE(t.in_progress,0)=0
@@ -1080,6 +1198,9 @@ class Api:
                 self._db.update(data)
             else:
                 self._db.add(data)
+            # 开始时间已过的待办要立刻催办一次，不能等 10 秒后的常规轮询
+            self._db.ensure_nags()
+            self._app.kick_reminders()
             return None
         except Exception as e:
             return str(e)
@@ -1143,6 +1264,17 @@ class Api:
 
     def snooze(self, rid, minutes):
         self._db.snooze(rid, minutes)
+
+    def snooze_many(self, rids, minutes):
+        """摘要窗点「稍后处理」：整批推迟，避免关掉摘要就等于丢掉这些提醒。"""
+        n = 0
+        for rid in rids or []:
+            try:
+                self._db.snooze(rid, minutes)
+                n += 1
+            except Exception as e:
+                _log("批量推迟提醒失败 rid=%s: %s" % (rid, e))
+        return n
 
     def mark_triggered(self, rid):
         self._db.mark_triggered(rid)
@@ -1271,7 +1403,7 @@ class Api:
             save_window_rect(hwnd)
 
     def win_start_resize(self, edge):
-        """四角缩放：按下角落热区后由后台线程轮询光标改窗口大小。
+        """八向缩放：按下角落或边缘热区后由后台线程轮询光标改窗口大小。
 
         frameless 窗口没有系统边框可拖，所以这条路径自己算新矩形。最小尺寸与
         create_window 的 min_size 保持一致（都是屏幕工作区的一半），按窗口所在
@@ -1281,7 +1413,7 @@ class Api:
         if not hwnd:
             _log("缩放：找不到窗口句柄")
             return False
-        if edge not in ("nw", "ne", "sw", "se"):
+        if edge not in ("nw", "ne", "sw", "se", "n", "s", "w", "e"):
             return False
         if _DRAG_STATE.get("active") or _RESIZE_STATE.get("active"):
             _log(f"缩放：已有操作在进行 edge={edge} drag={_DRAG_STATE} resize={_RESIZE_STATE}")
@@ -1293,7 +1425,7 @@ class Api:
         return True
 
     def _resize_loop(self, hwnd, edge):
-        """按「按下点 → 当前光标」的位移改窗口矩形，左上角/右下角固定不动。"""
+        """按「按下点 → 当前光标」的位移改窗口矩形，未被拖动的边固定不动。"""
         u = ctypes.windll.user32
         h = ctypes.c_void_p(hwnd)
         pt = ctypes.wintypes.POINT()
@@ -1417,6 +1549,42 @@ class Api:
 
     def set_setting(self, key, value):
         s = load_settings(); s[key] = value; save_settings(s)
+
+    def set_dnd(self, enabled, start, end):
+        """保存免打扰设置并回显归一化后的值；非法时间回落到默认值。"""
+        s = load_settings()
+        s["dnd_enabled"] = bool(enabled)
+        s["dnd_start"] = _norm_hhmm(start, DND_DEFAULT_START)
+        s["dnd_end"] = _norm_hhmm(end, DND_DEFAULT_END)
+        save_settings(s)
+        return {"enabled": s["dnd_enabled"], "start": s["dnd_start"], "end": s["dnd_end"]}
+
+    def play_test_sound(self):
+        """设置页的「试听」按钮：不受提醒开关影响，点了就一定响一次。"""
+        play_chime()
+        return True
+
+    # ---- 托盘右键菜单 ----
+    def tray_summary(self):
+        rows = self._db.active()
+        today = datetime.now().strftime("%Y-%m-%d")
+        n_today = 0
+        for t in rows:
+            if (t.get("start_at") or "").startswith(today) or (t.get("due_at") or "").startswith(today):
+                n_today += 1
+        return {"active": len(rows), "today": n_today}
+
+    def tray_action(self, action):
+        self._app.hide_tray_menu()
+        if action == "show":
+            self._app._tray_show()
+        elif action == "new":
+            self._app._tray_new()
+        elif action == "settings":
+            self._app._tray_settings()
+        elif action == "quit":
+            self._app._tray_quit()
+        return True
 
     # ---- 全局快捷键 ----
     def get_hotkeys(self):
@@ -1803,7 +1971,16 @@ class App:
         self.window = None
         self.remind_win = None
         self.tray = None
+        self.tray_win = None
         self.running = True
+        # 托盘自绘右键菜单：位置/显隐/观察线程代次，代次变化让旧线程自然退出
+        self._tray_menu_lock = threading.Lock()
+        self._tray_menu_visible = False
+        self._tray_menu_gen = 0
+        self._tray_menu_rect = (0, 0, 0, 0)
+        # 休眠/长时间挂起检测：轮询间隔远大于 10 秒就把这一轮到期的提醒合并成摘要
+        self._last_poll_ts = None
+        self._dnd_hold_pending = False
         self._hotkey_thread_id = None
         # 最近一次注册结果：{action: {"combo":..., "ok":bool, "error":str}}
         self._hotkey_status = {}
@@ -1813,6 +1990,8 @@ class App:
         # 否则后一条会把前一条覆盖掉，等于静默丢了提醒。
         self._reminder_queue = []
         self._reminder_lock = threading.Lock()
+        # 常规轮询和「新建后立即检查」共用，避免同一条催办被两个线程重复弹出
+        self._poll_lock = threading.Lock()
         self._reminder_showing = False
         self._reminder_shown_at = 0.0
         # 新提醒先让页面量好高度（resize_reminder）再显示窗口，避免先弹出 300px 再跳高
@@ -1955,14 +2134,99 @@ class App:
                 pass
 
     def setup_tray(self):
-        menu = pystray.Menu(
-            pystray.MenuItem("显示主窗口", self._tray_show, default=True),
-            pystray.MenuItem("新建待办", self._tray_new),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("退出", self._tray_quit),
-        )
-        self.tray = pystray.Icon(APP_NAME, self.make_icon(), APP_NAME, menu)
+        # 右键不再用系统原生菜单：改成自绘的 Fluent 风格弹出窗（web/tray.html），
+        # 样式与 WorkBuddy 的托盘菜单一致：圆角卡片 + 头部信息 + 带图标的分组条目。
+        # 左键仍是唤起主窗口，右键在这里接管并交给 open_tray_menu()。
+        app = self
+
+        class TrayIcon(pystray.Icon):
+            def _on_notify(self, wparam, lparam):
+                if sys.platform != "win32":
+                    return super()._on_notify(wparam, lparam)
+                from pystray._util import win32 as _w
+                if lparam == _w.WM_RBUTTONUP:
+                    app.open_tray_menu()
+                elif lparam == _w.WM_LBUTTONUP:
+                    app._tray_show()
+
+        self.tray = TrayIcon(APP_NAME, self.make_icon(), APP_NAME)
         threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def open_tray_menu(self):
+        """在光标处弹出自绘托盘菜单，自动避开屏幕边缘。"""
+        if not self.tray_win or not self.running:
+            return
+        u = ctypes.windll.user32
+        pt = ctypes.wintypes.POINT()
+        hwnd, dpi = None, 96
+        try:
+            hwnd = self.tray_win.native.Handle.ToInt32()
+            dpi = u.GetDpiForWindow(hwnd) or 96
+        except Exception:
+            # 首次右键时隐藏窗可能还没创建句柄，先显示一次再取（随即会被摆到光标处）
+            try:
+                self.tray_win.show()
+                hwnd = self.tray_win.native.Handle.ToInt32()
+                dpi = u.GetDpiForWindow(hwnd) or 96
+            except Exception as e:
+                _log(f"托盘菜单取窗口句柄失败: {e}")
+                return
+        scale = float(dpi) / 96.0
+        mw, mh = int(236 * scale), int(276 * scale)
+        u.GetCursorPos(ctypes.byref(pt))
+        sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        x = max(0, min(pt.x - mw + 8, sw - mw))
+        y = max(0, min(pt.y - mh + 8, sh - mh))
+        self._tray_menu_rect = (x, y, mw, mh)
+        # 必须先走 pywebview 的 show()：隐藏创建的 WebView2 窗口若直接用
+        # SetWindowPos(SWP_SHOWWINDOW) 顶出来，只会出现一个空白窗（WebView 没初始化）。
+        try:
+            self.tray_win.show()
+        except Exception as e:
+            _log(f"托盘菜单显示失败: {e}")
+            return
+        # 再挪到光标处；SWP_NOZORDER | SWP_NOACTIVATE，不再带 SWP_SHOWWINDOW
+        u.SetWindowPos(hwnd, None, x, y, mw, mh, 0x0004 | 0x0010)
+        try:
+            self.tray_win.evaluate_js("refreshTrayMenu()")
+        except Exception:
+            pass
+        with self._tray_menu_lock:
+            self._tray_menu_gen += 1
+            self._tray_menu_visible = True
+            gen = self._tray_menu_gen
+        threading.Thread(target=self._tray_menu_watch, args=(gen,), daemon=True).start()
+
+    def hide_tray_menu(self):
+        with self._tray_menu_lock:
+            if not self._tray_menu_visible:
+                return
+            self._tray_menu_visible = False
+            self._tray_menu_gen += 1
+        try:
+            if self.tray_win:
+                self.tray_win.hide()
+        except Exception:
+            pass
+
+    def _tray_menu_watch(self, gen):
+        """点菜单外或按 Esc 关掉自绘菜单；代次变化说明已经关了或重新打开过。"""
+        u = ctypes.windll.user32
+        while self.running:
+            with self._tray_menu_lock:
+                if gen != self._tray_menu_gen or not self._tray_menu_visible:
+                    return
+            if u.GetAsyncKeyState(0x1B) & 0x8000:      # Esc
+                self.hide_tray_menu()
+                return
+            if u.GetAsyncKeyState(0x01) & 0x8000:      # 左键：落在菜单外就关
+                pt = ctypes.wintypes.POINT()
+                u.GetCursorPos(ctypes.byref(pt))
+                x, y, w, h = self._tray_menu_rect
+                if not (x <= pt.x < x + w and y <= pt.y < y + h):
+                    self.hide_tray_menu()
+                    return
+            time.sleep(0.05)
 
     def _tray_show(self, *_):
         if not self.window:
@@ -1978,6 +2242,11 @@ class App:
         if self.window:
             self.window.show()
             self.window.evaluate_js("openEdit(null)")
+
+    def _tray_settings(self, *_):
+        if self.window:
+            self.window.show()
+            self.window.evaluate_js("setPage('settings')")
 
     def _tray_quit(self, *_):
         self.running = False
@@ -2006,20 +2275,92 @@ class App:
     def reminder_loop(self):
         while self.running:
             try:
-                # 先给「开始日期已过、还没开始」的待办补每日催办，再一起取到期提醒
-                self.db.ensure_nags()
-                due = self.db.due_reminders()
+                self.poll_reminders_once()
+            except Exception as e:
+                _log("提醒轮询异常：%s" % e)
+            time.sleep(10)
+
+    def kick_reminders(self):
+        """新建/编辑待办后立刻检查一次到期提醒，不必等 10 秒后的常规轮询。"""
+        t = threading.Timer(0.05, self._kick_reminders_now)
+        t.daemon = True
+        t.start()
+
+    def _kick_reminders_now(self):
+        try:
+            self.poll_reminders_once()
+        except Exception as e:
+            _log("立即提醒检查失败：%s" % e)
+
+    def poll_reminders_once(self):
+        """给已过开始时间的待办补催办，并把所有到期提醒推入显示队列。"""
+        with self._poll_lock:
+            now_ts = time.time()
+            gap = now_ts - self._last_poll_ts if self._last_poll_ts else 0.0
+            self._last_poll_ts = now_ts
+            # 休眠 / 长时间挂起会让 10 秒一次的轮询出现巨大间隔，醒来后不要再一条条弹窗
+            wake_merge = gap >= 120
+            if wake_merge:
+                _log("检测到轮询间隔 %.0fs，按唤醒处理：本轮提醒合并成摘要" % gap)
+
+            # 先给「开始日期已过、还没开始」的待办补每日催办，再一起取到期提醒
+            self.db.ensure_nags()
+            due = self.db.due_reminders()
+            # 同一条待办这一轮已经有开始/结束提醒时，不再叠加催办，保证每天最多打扰一次
+            already_ids = {p["id"] for p in due if p["rkind"] != "nag"}
+
+            # 免打扰时段：不弹窗、不通知，把提醒整体挪到时段结束时刻再弹
+            if in_dnd():
+                end = dnd_end_datetime()
+                end_s = self.db._ts(end) if end else None
                 for p in due:
                     if p["rkind"] == "nag":
-                        # 催办不消耗掉，只是推到明天同一时刻
+                        # 催办本来就是每天一次，直接推到明天 09:00
                         self.db.advance_nag(p["rid"])
+                    elif end_s:
+                        with self.db.conn() as c:
+                            c.execute("UPDATE reminders SET fire_at=? WHERE id=?",
+                                      (end_s, p["rid"]))
+                        self._dnd_hold_pending = True
+                return
+
+            # 唤醒后，或免打扰刚结束攒了一批：合并成一条摘要窗
+            merge = wake_merge or self._dnd_hold_pending
+            self._dnd_hold_pending = False
+            if merge and len(due) >= 2:
+                items = []
+                for p in due:
+                    if p["rkind"] == "nag":
+                        self.db.advance_nag(p["rid"])
+                        if p["id"] in already_ids:
+                            continue                  # 本轮已有其它提醒，催办静默顺延
+                        self.db.bump_nag(p["rid"])
+                        p["nag_count"] = (p.get("nag_count") or 0) + 1
                     else:
                         self.db.mark_triggered(p["rid"])
-                    self.notify("待办提醒", p["title"])
-                    self.enqueue_reminder(p)
-            except Exception:
-                pass
-            time.sleep(10)
+                    items.append({
+                        "id": p["id"], "rid": p["rid"], "title": p.get("title") or "",
+                        "start_at": p.get("start_at") or "", "due_at": p.get("due_at") or "",
+                        "rkind": p.get("rkind") or "", "notes": p.get("notes") or "",
+                        "nag_count": p.get("nag_count") or 0,
+                    })
+                if items:
+                    self.notify("待办提醒", "有 %d 条提醒需要处理" % len(items))
+                    self.enqueue_reminder({"kind": "summary", "count": len(items), "items": items})
+                return
+
+            for p in due:
+                if p["rkind"] == "nag":
+                    # 催办不消耗掉，只是推到明天同一时刻，并累计催办次数
+                    self.db.advance_nag(p["rid"])
+                    if p["id"] in already_ids:
+                        continue  # 本轮已有其它提醒，催办静默顺延，不计数
+                    self.db.bump_nag(p["rid"])
+                    p["nag_count"] = (p.get("nag_count") or 0) + 1
+                else:
+                    self.db.mark_triggered(p["rid"])
+                self.notify("待办提醒", p["title"])
+                self.enqueue_reminder(p)
 
     def enqueue_reminder(self, p):
         with self._reminder_lock:
@@ -2041,6 +2382,12 @@ class App:
             self._reminder_showing = True
             self._reminder_shown_at = time.time()
         payload = json.dumps(p, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
+        # 提示音：设置里可关；摘要窗也只响一声，不会连响
+        try:
+            if load_settings().get("remind_sound", True):
+                play_chime()
+        except Exception:
+            pass
         # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到
         try:
             if self.remind_win:
@@ -2393,21 +2740,25 @@ def clear_topmost(hwnd, why=""):
 
 
 def _resize_rect(edge, rect, dx, dy, min_w, min_h):
-    """四角缩放：按位移算出新的 (x, y, w, h)，对面那条边固定不动。
+    """八向缩放：按位移算出新的 (x, y, w, h)，未被拖动的边固定不动。
 
-    edge 取 nw/ne/sw/se；缩到最小时不再继续变小，窗口也不会「缩到反向」。
+    edge 取 nw/ne/sw/se/n/s/w/e；缩到最小时不再继续变小，窗口也不会「缩到反向」。
     """
     x0, y0, w0, h0 = rect
     nx, ny, nw, nh = x0, y0, w0, h0
-    if "w" in edge:                       # 左边拖：右边缘固定
+    left = "w" in edge
+    right = "e" in edge
+    top = "n" in edge
+    bottom = "s" in edge
+    if left:                              # 左边拖：右边缘固定
         nw = max(w0 - dx, min_w)
         nx = x0 + (w0 - nw)
-    else:                                 # 右边拖：左边缘固定
+    elif right:                           # 右边拖：左边缘固定
         nw = max(w0 + dx, min_w)
-    if "n" in edge:                       # 上边拖：下边缘固定
+    if top:                               # 上边拖：下边缘固定
         nh = max(h0 - dy, min_h)
         ny = y0 + (h0 - nh)
-    else:                                 # 下边拖：上边缘固定
+    elif bottom:                          # 下边拖：上边缘固定
         nh = max(h0 + dy, min_h)
     return (nx, ny, nw, nh)
 
@@ -2709,6 +3060,17 @@ def main():
             _log(f"提醒窗关闭后切换下一条失败：{e}")
         return False
     app.remind_win.events.closing += on_remind_closing
+
+    # 托盘右键自绘菜单：无边框、置顶、初始隐藏的小窗，右键时由 open_tray_menu() 定位并显示
+    tray_html = res_path(os.path.join("web", "tray.html"))
+    app.tray_win = webview.create_window(
+        "托盘菜单", tray_html, js_api=api,
+        width=236, height=276, frameless=True, on_top=True, hidden=True,
+        resizable=False, background_color="#FFFFFF", text_select=False)
+    def on_tray_menu_closing():
+        app.hide_tray_menu()
+        return False
+    app.tray_win.events.closing += on_tray_menu_closing
 
     app.setup_tray()
     app.setup_hotkeys()

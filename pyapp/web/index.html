@@ -73,9 +73,9 @@ body {
   .titlebar .tb-btn.close:hover { background:#C42B1C; }
 }
 
-/* 四角缩放热区：窗口无边框（frameless）时系统没有可拖的边框，
-   这里在四个角放 12px 的透明块，按下后由后端接管改窗口大小。
-   只放在角上，不影响标题栏拖动和内容区点击；最大化时整体隐藏。 */
+/* 八向缩放热区：窗口无边框（frameless）时系统没有可拖的边框，
+   四角 12px、四边 6px 透明块，按下后由后端接管改窗口大小。
+   边热区从角的后面开始，避免和四角抢事件；最大化时整体隐藏。 */
 .rs-handle {
   position:fixed; width:12px; height:12px; z-index:200;
   -webkit-app-region:no-drag; app-region:no-drag;
@@ -84,6 +84,10 @@ body {
 .rs-handle[data-rs="ne"] { right:0; top:0; cursor:nesw-resize; }
 .rs-handle[data-rs="sw"] { left:0; bottom:0; cursor:nesw-resize; }
 .rs-handle[data-rs="se"] { right:0; bottom:0; cursor:nwse-resize; }
+.rs-handle[data-rs="n"] { left:12px; right:12px; top:0; width:auto; height:6px; cursor:ns-resize; }
+.rs-handle[data-rs="s"] { left:12px; right:12px; bottom:0; width:auto; height:6px; cursor:ns-resize; }
+.rs-handle[data-rs="w"] { left:0; top:12px; bottom:12px; width:6px; height:auto; cursor:ew-resize; }
+.rs-handle[data-rs="e"] { right:0; top:12px; bottom:12px; width:6px; height:auto; cursor:ew-resize; }
 body.is-max .rs-handle { display:none; }
 
 .app { display:flex; flex:1; min-height:0; }
@@ -543,6 +547,10 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .rc-row .tp-wrap { width:104px; flex:none; height:35px; }
 .rc-row .tp-wrap input { padding:0 19px 0 8px; font-size:13px; background:var(--card); }
 .rc-row .tp-wrap .tp-ico { right:6px; }
+/* 设置页免打扰时段的时间框：与新建待办里的时间框（.rc-row .tp-wrap）保持一致 */
+#dndTimes .tp-wrap { width:104px; flex:none; height:35px; }
+#dndTimes .tp-wrap input { padding:0 19px 0 8px; font-size:13px; background:var(--card); }
+#dndTimes .tp-wrap .tp-ico { right:6px; }
 /* 重复配置里的周几下拉：与同行的时分框（35px / 104px）对齐 */
 .rc-row .win-select { flex:none; }
 .rc-row .win-sel-btn { width:104px; min-width:0; height:35px; padding:0 8px; font-size:13px; }
@@ -659,6 +667,8 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
   color:var(--text); font-size:13px; font-family:var(--font); cursor:pointer;
   transition:background .12s, border-color .12s;
 }
+/* 设置页「备份保留」这类短值下拉：收窄到和普通按钮差不多宽，不要空一大截 */
+.win-select.ws-compact .win-sel-btn { min-width:0; width:84px; padding:0 10px; gap:6px; }
 .win-sel-btn:hover { background:var(--chip); }
 .win-sel-btn.open { border-color:var(--accent); }
 .win-sel-btn:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
@@ -918,11 +928,15 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 <!-- Win11 风格下拉浮层（设置页复用） -->
 <div class="win-sel-menu" id="winSelMenu" hidden></div>
 
-<!-- 四角缩放热区：窗口无边框，靠这四个角接管鼠标拖拽改窗口大小 -->
+<!-- 八向缩放热区：窗口无边框，靠四角 + 四边接管鼠标拖拽改窗口大小 -->
 <div class="rs-handle" data-rs="nw"></div>
 <div class="rs-handle" data-rs="ne"></div>
 <div class="rs-handle" data-rs="sw"></div>
 <div class="rs-handle" data-rs="se"></div>
+<div class="rs-handle" data-rs="n"></div>
+<div class="rs-handle" data-rs="s"></div>
+<div class="rs-handle" data-rs="w"></div>
+<div class="rs-handle" data-rs="e"></div>
 
 <!-- 日期选择日历（仿 Windows 日历浮层） -->
 <div class="cal-pop" id="calPopup">

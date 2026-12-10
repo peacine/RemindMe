@@ -8,6 +8,7 @@ datas = [
     ('web/index.html', 'web'),
     ('web/app.js', 'web'),
     ('web/reminder.html', 'web'),
+    ('web/tray.html', 'web'),
     ('icon.ico', '.'),
 ]
 

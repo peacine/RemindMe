@@ -41,6 +41,17 @@
   .done-box { display:none; margin-top:10px; }
   .done-box textarea { width:100%; height:56px; resize:none; padding:8px; border:1px solid #dfe3e8;
                        border-radius:5px; font-size:12.5px; font-family:inherit; }
+  /* 休眠唤醒 / 免打扰结束后的汇总窗：一条卡片里逐条处理，不连续弹窗 */
+  .sum-list { max-height:330px; overflow-y:auto; padding-right:2px; }
+  .sum-item { border:1px solid #e7eaee; border-radius:7px; padding:8px 9px; margin-bottom:7px; }
+  .sum-item .t { font-size:13px; font-weight:600; color:#1f2329; word-break:break-word; }
+  .sum-item .m { font-size:11.5px; color:#8a9099; margin-top:3px; }
+  .sum-item .row { display:flex; gap:6px; margin-top:7px; }
+  button.mini { flex:none; padding:5px 11px; border:1px solid #dfe3e8; border-radius:5px;
+                background:#fff; color:#333; font-size:12px; font-family:inherit; cursor:pointer; }
+  button.mini:hover { background:#f5f7fa; }
+  button.mini.primary { background:#378ADD; border-color:#378ADD; color:#fff; }
+  button.mini.primary:hover { background:#2f79c4; }
   .hidden { display:none !important; }
 </style>
 </head>
@@ -54,6 +65,14 @@
   <div class="meta" id="meta"></div>
   <!-- 只有备注区滚动：标题和时间始终可见 -->
   <div id="bodyBox"><div id="extra"></div></div>
+  <!-- 唤醒/免打扰汇总：每条独立处理，避免一次弹十几个窗 -->
+  <div id="summaryBox" class="hidden">
+    <div class="sum-list" id="sumList"></div>
+    <div class="btns">
+      <button class="b" id="sumOpen">打开主界面</button>
+      <button class="b primary" id="sumClose">稍后处理</button>
+    </div>
+  </div>
   <!-- 不再提供「推迟几分钟」：关掉就等于 1 小时后再提醒，只用这两个动作处理 -->
   <div class="btns">
     <button class="b" id="progress">进行中</button>
@@ -70,7 +89,7 @@
 <script>
 let data = null;
 let hideTimer = null;
-const CLOSE_MINUTES = 60;        // 关闭 / Esc / 5 秒自动消失：一律 1 小时后再提醒
+const CLOSE_MINUTES = 60;        // 关闭 / Esc / 10 秒自动消失：一律 1 小时后再提醒
 const $ = id => document.getElementById(id);
 function hide() {
   clearTimeout(hideTimer);
@@ -82,8 +101,17 @@ function hide() {
 }
 
 // 「关掉但没处理」统一走这里：关闭浮窗 + 1 小时后再提醒。
-// 右上角 ×、Esc、5 秒自动消失都算这一类；催办(nag)由后端特判成「明天 09:00 再来」。
+// 右上角 ×、Esc、10 秒自动消失都算这一类；催办(nag)由后端特判成「明天 09:00 再来」。
 async function closeWithDefer() {
+  // 汇总窗里这些提醒已经标记触发过，关窗时必须整批推迟，否则就被静默丢掉了
+  if (data && data.kind === 'summary') {
+    const rids = (data.items || []).map(function (x) { return x.rid; }).filter(Boolean);
+    hide();
+    if (rids.length) {
+      try { await pywebview.api.snooze_many(rids, CLOSE_MINUTES); } catch (e) {}
+    }
+    return;
+  }
   const rid = data && data.rid;
   hide(); // 先清状态，避免连点重复推迟
   if (!rid) return;
@@ -170,9 +198,52 @@ function openLink(ev, el) {
   if (window.pywebview && pywebview.api) pywebview.api.open_url(el.dataset.url);
 }
 
+function sumTip(it) {
+  if (it.rkind === 'nag') return '每日催办' + (it.nag_count ? ' · 已催办 ' + it.nag_count + ' 次' : '');
+  if (it.rkind === 'start') return '开始时间到了';
+  if (it.rkind === 'due') return '结束时间到了';
+  return '待办提醒';
+}
+function renderSummary() {
+  if (!data || data.kind !== 'summary') return;
+  $('sumList').innerHTML = (data.items || []).map(function (it, i) {
+    return '<div class="sum-item" data-i="' + i + '">'
+      + '<div class="t">' + esc(it.title) + '</div>'
+      + '<div class="m">' + esc(sumTip(it)) + ' · ' + esc(rangeText(it.start_at, it.due_at)) + '</div>'
+      + '<div class="row">'
+      + '<button class="mini" data-act="progress">进行中</button>'
+      + '<button class="mini primary" data-act="done">已完成</button>'
+      + '</div></div>';
+  }).join('');
+  autosize();
+}
+
 window.showReminder = function (p) {
   data = p;
   clearTimeout(hideTimer);
+  // 休眠唤醒 / 免打扰攒下的多条提醒：一张卡片逐条处理
+  if (p.kind === 'summary') {
+    $('tag').textContent = '⏰ 提醒汇总';
+    $('title').textContent = '有 ' + p.count + ' 条提醒需要处理';
+    $('meta').textContent = '这些是唤醒或免打扰期间攒下的提醒';
+    $('extra').innerHTML = '';
+    $('progress').classList.add('hidden');
+    $('done').classList.add('hidden');
+    $('doneBox').style.display = 'none';
+    $('summaryBox').classList.remove('hidden');
+    renderSummary();
+    if (window.pywebview && pywebview.api) {
+      pywebview.api.get_setting('remind_stay').then(function (stay) {
+        if (stay === 'flash') hideTimer = setTimeout(function () {
+          if ($('doneBox').style.display === 'block') return;
+          closeWithDefer();
+        }, 10000);
+      }).catch(function () {});
+    }
+    return;
+  }
+  $('summaryBox').classList.add('hidden');
+  $('done').classList.remove('hidden');
   // 每日催办：开始日期早已过去但一直没点「开始中」，只给「进行中 / 已完成」，
   // 关掉等于「今天不再提醒」，由后端推到明天 09:00
   const isNag = p.rkind === 'nag';
@@ -187,6 +258,7 @@ window.showReminder = function (p) {
   let extra = '';
   if (p.in_progress) extra += '<div class="prog">● 进行中</div>';
   if (p.snooze_count && !isNag) extra += '<div class="snooze">已推迟 ' + p.snooze_count + ' 次</div>';
+  if (isNag && p.nag_count) extra += '<div class="snooze">已催办 ' + p.nag_count + ' 次</div>';
   if (p.notes) extra += '<div class="notes">' + linkify(p.notes) + '</div>';
   $('extra').innerHTML = extra;
   $('bodyBox').scrollTop = 0;   // 备注很长时从第一行开始看，不要停在底部
@@ -195,12 +267,12 @@ window.showReminder = function (p) {
   autosize();
   if (window.pywebview && pywebview.api) {
     pywebview.api.get_setting('remind_stay').then(function (stay) {
-      // 5 秒内没点任何按钮就自动消失：当作「关闭」，同样 1 小时后再提醒，
+      // 10 秒内没点任何按钮就自动消失：当作「关闭」，同样 1 小时后再提醒，
       // 不能就这么把这条提醒消耗掉（以前是直接 hide，等于永远不再提醒了）
       if (stay === 'flash') hideTimer = setTimeout(function () {
         if ($('doneBox').style.display === 'block') return; // 正在填完成情况，别抢
         closeWithDefer();
-      }, 5000);
+      }, 10000);
     }).catch(function () {});
   }
 };
@@ -233,14 +305,54 @@ $('done').addEventListener('click', function () {
 });
 $('doneCancel').addEventListener('click', function () {
   $('doneBox').style.display = 'none';
+  if (data) data._completing = null;
   autosize();
 });
+// 汇总窗逐条处理：进行中直接改状态；已完成复用下方的完成情况输入框
+$('sumList').addEventListener('click', async function (e) {
+  const btn = e.target.closest && e.target.closest('button[data-act]');
+  if (!btn || !data || data.kind !== 'summary' || btn.disabled) return;
+  const box = btn.closest('.sum-item');
+  const i = +box.dataset.i;
+  const it = data.items[i];
+  if (!it) return;
+  if (btn.dataset.act === 'done') {
+    data._completing = i;
+    $('notes').value = '';
+    $('doneBox').style.display = 'block';
+    autosize();
+    return;
+  }
+  btn.disabled = true;
+  try {
+    await Promise.race([
+      pywebview.api.set_in_progress(it.id, true, it.rid),
+      new Promise(function (resolve) { setTimeout(resolve, 2500); })
+    ]);
+  } catch (e) {
+  } finally {
+    btn.disabled = false;
+    if (!data) return;
+    data.items.splice(i, 1);
+    data.count = data.items.length;
+    if (!data.items.length) hide(); else renderSummary();
+  }
+});
+$('sumOpen').addEventListener('click', function () {
+  if (window.pywebview && pywebview.api) pywebview.api.tray_action('show');
+  hide();
+});
+$('sumClose').addEventListener('click', function () { closeWithDefer(); });
 $('doneOk').addEventListener('click', async function () {
   if (!data) return;
   const btn = $('doneOk');
   if (btn.disabled) return;                 // 连点只算一次，避免重复完成
   btn.disabled = true;
-  const tid = data.id, rid = data.rid, notes = $('notes').value || '';
+  const isSum = data.kind === 'summary' && data._completing != null;
+  const sumItem = isSum ? data.items[data._completing] : null;
+  const tid = isSum ? sumItem.id : data.id;
+  const rid = isSum ? sumItem.rid : data.rid;
+  const notes = $('notes').value || '';
   let err = null;
   try {
     // 先落库再关窗：以前是先隐藏窗口再调后端，后端万一没执行成功，
@@ -261,7 +373,15 @@ $('doneOk').addEventListener('click', async function () {
   }
   try { await pywebview.api.mark_triggered(rid); } catch (e) {}
   btn.disabled = false;
-  hide();
+  if (isSum && data) {
+    data.items.splice(data._completing, 1);
+    data._completing = null;
+    data.count = data.items.length;
+    $('doneBox').style.display = 'none';
+    if (!data.items.length) hide(); else renderSummary();
+  } else {
+    hide();
+  }
 });
 
 document.addEventListener('keydown', function (e) {

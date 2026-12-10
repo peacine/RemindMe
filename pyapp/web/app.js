@@ -73,6 +73,11 @@ document.querySelectorAll('.nav-item').forEach(el => {
     render();
   });
 });
+// 托盘菜单等外部入口直接切页，复用同一套导航逻辑
+window.setPage = (page) => {
+  const el = document.querySelector('.nav-item[data-page="' + page + '"]');
+  if (el) el.click();
+};
 
 // ---------- 待办页 今天/本周/全部 切换（按 start_at 判定）----------
 // 滑动高亮块跟随当前选中项；animate=false 用于初始化/尺寸变化时直接定位，不播放动画
@@ -89,6 +94,17 @@ function moveScopeThumb(scope, animate = true) {
     thumb.style.transition = '';
   }
 }
+// 最大化状态只会在窗口尺寸变化/重新获得焦点时变，没必要每秒跨 JS↔Python 查一次。
+// resize 连续触发时做尾防抖：拖动过程中不查，停下来后再同步一次图标即可。
+let maxSyncTimer = null;
+function scheduleMaxSync() {
+  clearTimeout(maxSyncTimer);
+  maxSyncTimer = setTimeout(syncMaxFromWindow, 250);
+}
+function syncMaxFromWindow() {
+  if (!(window.pywebview && pywebview.api && pywebview.api.win_is_max)) return;
+  pywebview.api.win_is_max().then(max => tbSyncMaxIcon(!!max)).catch(() => {});
+}
 window.setScope = (scope) => {
   state.scope = scope;
   $('scopeToday').classList.toggle('active', scope === 'today');
@@ -97,7 +113,11 @@ window.setScope = (scope) => {
   moveScopeThumb(scope);
   render();
 };
-window.addEventListener('resize', () => moveScopeThumb(state.scope, false));
+window.addEventListener('resize', () => {
+  moveScopeThumb(state.scope, false);
+  scheduleMaxSync();
+});
+window.addEventListener('focus', scheduleMaxSync);
 // 待办是否落在「今天」或「本周」：按 [开始日, 结束日] 区间与视图范围是否相交判断。
 // 只要事项横跨今天（例如昨天开始、今天结束），今天视图就要展示。
 function currentScopeRange() {
@@ -362,8 +382,11 @@ async function renderArchiveTree(seq) {
 
 function atBuildGroups(items, year, mode, gid) {
   const map = {};
+  // 同一年所有事项共用 jan1 / 偏移，避免每条归档重复创建两个 Date
+  const jan1 = new Date(year, 0, 1);
+  const yearOffset = (jan1.getDay() + 6) % 7;
   for (const t of items) {
-    const key = mode === 'week' ? atWeekOfYear(t, year) : t.cm;
+    const key = mode === 'week' ? atWeekOfYear(t, year, jan1, yearOffset) : t.cm;
     if (key == null) continue;
     (map[key] || (map[key] = [])).push(t);
   }
@@ -377,13 +400,12 @@ function atBuildGroups(items, year, mode, gid) {
   }));
 }
 // 完成日期在日历年内的周序号：周一为一周起点，含 1 月 1 日的那周为第 1 周。
-function atWeekOfYear(t, year) {
+function atWeekOfYear(t, year, jan1 = new Date(year, 0, 1), offset = (jan1.getDay() + 6) % 7) {
   const s = (t.completed_at || '').slice(0, 10);
   const p = s.split('-').map(Number);
   if (p.length !== 3 || p[0] !== year) return null;
   const d = new Date(p[0], p[1] - 1, p[2]);
-  const jan1 = new Date(year, 0, 1);
-  const offset = (jan1.getDay() + 6) % 7; // 1月1日是本周第几天(周一=0)
+  // offset 是 1 月 1 日是本周第几天（周一=0）
   return Math.floor((offset + (d - jan1) / 86400000) / 7) + 1;
 }
 function atWeekRange(year, week) {
@@ -512,17 +534,18 @@ window.atDeleteSelected = async () => {
 
 const REPEAT_LABEL = { daily:'每天', weekly:'每周', monthly:'每月' };
 // 状态色按一件事的推进顺序走：蓝（开始时间未到）→ 绿（进行中）→ 橙（今天到期）→ 红（已过期）。
-// 判定顺序：已过期 → 点过「开始中」→ 开始时间未到 → 今天到期 → 已开始 → 未开始。
-// 点过「开始中」优先于「今天到期」：提醒常常在开始前 5 分钟弹出，用户点了开始中就要看到绿色；
-// 「今天到期」的橙色留给「结束时间就是今天、但还没开始做」的事项，起催办作用。
+// 判定顺序：点过「开始中」→ 已过期 → 开始时间未到 → 今天到期 → 已开始 → 未开始。
+// 「进行中」优先于「已逾期」：提醒窗点完进行中后，主窗口必须立刻看到绿色状态，
+// 不能被红色逾期边框盖住；「今天到期」的橙色留给还没开始做的事项，起催办作用。
 function dueState(t) {
+  // 无到期时间的进行中事项也要显示绿色，所以放在 due_at 早退之前
+  if (t.in_progress) return { cls:'in-progress', tag:'' };
   if (!t.due_at) return { cls:'', tag:'' };
   const due = new Date(t.due_at.replace(/-/g,'/'));
   if (isNaN(due.getTime())) return { cls:'', tag:'' };
   const now = new Date();
   const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate()+1).getTime();
   if (due.getTime() < now) return { cls:'overdue', tag:'已逾期' };
-  if (t.in_progress) return { cls:'in-progress', tag:'' };
   const start = t.start_at ? new Date(t.start_at.replace(/-/g,'/')) : null;
   const hasStart = !!(start && !isNaN(start.getTime()));
   if (hasStart && start.getTime() > now.getTime()) return { cls:'not-started', tag:'' };
@@ -1172,7 +1195,7 @@ $('fRepeatSlot').innerHTML = winSelectHtml('fRepeat', {
 $('fBeforeSlot').innerHTML = winSelectHtml('fBefore', {
   value: '0',
   options: [
-    { value: '0', label: '准点（0 分钟）' },
+    { value: '0', label: '准点' },
     { value: '5', label: '提前 5 分钟' },
     { value: '10', label: '提前 10 分钟' },
     { value: '15', label: '提前 15 分钟' },
@@ -1279,7 +1302,8 @@ async function openEdit(id) {
   setTimeout(()=>$('fTitle').focus(), 50);
 }
 $('editCancel').addEventListener('click', () => { closeTimePicker(); $('editOverlay').classList.remove('show'); });
-$('editOverlay').addEventListener('click', e => { if (e.target === $('editOverlay')) { closeTimePicker(); $('editOverlay').classList.remove('show'); } });
+// 新建/编辑待办弹窗不再因点击遮罩关闭，避免误点背景丢失已填写内容；
+// 时间选择器仍由它自己的 document 点击监听负责关闭。
 $('editSave').addEventListener('click', async () => {
   $('editErr').textContent = '';
   const title = $('fTitle').value.trim();
@@ -1318,7 +1342,7 @@ $('editSave').addEventListener('click', async () => {
 });
 
 // ---------- 提醒弹窗 ----------
-// 「关掉但没处理」统一按 1 小时后再提醒（右上角 ×、Esc、5 秒自动消失都走这里）
+// 「关掉但没处理」统一按 1 小时后再提醒（右上角 ×、Esc、10 秒自动消失都走这里）
 const CLOSE_DEFER_MINUTES = 60;
 window.closeRemindOverlay = async () => {
   clearTimeout(state.remindHideTimer);
@@ -1343,12 +1367,12 @@ window.showReminder = (payload) => {
   // 进行中的提醒：只能「已完成」，不再显示「进行中」
   $('remindProgress').style.display = inProgress ? 'none' : '';
   $('remindOverlay').classList.add('show');
-  // 按设置决定停留：flash=置顶5秒后自动消失；sticky=一直置顶直到手动处理
+  // 按设置决定停留：flash=置顶10秒后自动消失；sticky=一直置顶直到手动处理
   clearTimeout(state.remindHideTimer);
   pywebview.api.get_setting('remind_stay').then(stay => {
     if (stay === 'flash') {
-      // 5 秒内没点任何按钮：同「关闭」，1 小时后再提醒，不能直接消耗掉这条提醒
-      state.remindHideTimer = setTimeout(() => { closeRemindOverlay(); }, 5000);
+      // 10 秒内没点任何按钮：同「关闭」，1 小时后再提醒，不能直接消耗掉这条提醒
+      state.remindHideTimer = setTimeout(() => { closeRemindOverlay(); }, 10000);
     }
   }).catch(() => {});
 };
@@ -1397,7 +1421,7 @@ function wsEnsureOption(id, def) {
 function winSelectHtml(id, def) {
   state.winSelects[id] = def;
   const cur = wsEnsureOption(id, def);
-  return `<div class="win-select" data-ws-wrap="${esc(id)}">
+  return `<div class="win-select ${def.cls || ''}" data-ws-wrap="${esc(id)}">
     <button type="button" class="win-sel-btn" data-ws="${esc(id)}"
             aria-haspopup="listbox" aria-expanded="false"
             onclick="toggleWinSelect(event, '${esc(id)}')">
@@ -1638,16 +1662,23 @@ function backupKeepLabel(days) {
 async function renderSettings() {
   closeWinSelect();
   // 这些读取互不依赖，并行发起，减少 JS ↔ Python 桥接的串行等待
-  const [auto, path, closeActionRaw, remindStayRaw, backupInfo, hotkeys] = await Promise.all([
+  const [auto, path, closeActionRaw, remindStayRaw, backupInfo, hotkeys,
+         dndOnRaw, dndStartRaw, dndEndRaw, soundRaw] = await Promise.all([
     pywebview.api.get_autostart(),
     pywebview.api.db_path(),
     pywebview.api.get_setting('close_action'),
     pywebview.api.get_setting('remind_stay'),
     pywebview.api.get_backup_info(),
-    pywebview.api.get_hotkeys()
+    pywebview.api.get_hotkeys(),
+    pywebview.api.get_setting('dnd_enabled'),
+    pywebview.api.get_setting('dnd_start'),
+    pywebview.api.get_setting('dnd_end'),
+    pywebview.api.get_setting('remind_sound')
   ]);
   const closeAction = closeActionRaw || 'tray';
   const remindStay = remindStayRaw || 'sticky';
+  const dndOn = !!dndOnRaw, dndStart = dndStartRaw || '22:00', dndEnd = dndEndRaw || '08:00';
+  const soundOn = soundRaw !== false;
   const bkKeep = backupInfo.keep || 30;
   const bkKeepDesc = '每天检查一次，超过保留时长的自动备份会被删除';
   const bkDirDesc = backupInfo.dir
@@ -1672,15 +1703,33 @@ async function renderSettings() {
         })}
       </div>
       <div class="set-row">
-        <div class="info"><div class="t">提醒停留</div><div class="d">提醒弹出后如何消失；关闭或 5 秒自动消失都会在 1 小时后再提醒</div></div>
+        <div class="info"><div class="t">提醒停留</div><div class="d">提醒弹出后如何消失；关闭或 10 秒自动消失都会在 1 小时后再提醒</div></div>
         ${winSelectHtml('remindStay', {
           value: remindStay,
           options: [
-            { value: 'flash', label: '置顶 5 秒后自动消失' },
+            { value: 'flash', label: '置顶 10 秒后自动消失' },
             { value: 'sticky', label: '一直置顶（手动关闭）' }
           ],
           onChange: 'setRemindStay'
         })}
+      </div>
+      <div class="set-row">
+        <div class="info"><div class="t">提醒声音</div><div class="d">提醒弹出时播放一声轻提示音</div></div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn" onclick="playTestSound()">试听</button>
+          <div class="toggle ${soundOn?'on':''}" onclick="toggleRemindSound(this)"></div>
+        </div>
+      </div>
+      <div class="set-row" style="flex-wrap:wrap">
+        <div class="info"><div class="t">免打扰时段</div><div class="d">时段内到期提醒不弹窗，结束后合并推送；支持跨零点</div></div>
+        <div class="toggle ${dndOn?'on':''}" onclick="toggleDnd(this)"></div>
+        <div id="dndTimes" style="display:${dndOn?'flex':'none'};align-items:center;gap:8px;width:100%;padding-left:2px;margin-top:2px">
+          <span style="font-size:12px;color:var(--text3)">从</span>
+          ${timeFieldHtml('dndStart', dndStart)}
+          <span style="font-size:12px;color:var(--text3)">到</span>
+          ${timeFieldHtml('dndEnd', dndEnd)}
+          <span style="font-size:11px;color:var(--text3);margin-left:2px">选完自动保存</span>
+        </div>
       </div>
     </div>
     <div class="section">
@@ -1696,6 +1745,7 @@ async function renderSettings() {
       <div class="set-row" id="backupKeepRow" style="${backupInfo.enabled?'':'display:none'}">
         <div class="info"><div class="t">备份保留</div><div class="d">${bkKeepDesc}</div></div>
         ${winSelectHtml('backupKeep', {
+          cls: 'ws-compact',
           value: String(bkKeep),
           fallbackLabel: v => v + ' 天',
           options: [
@@ -1769,6 +1819,33 @@ window.setCloseAction = async (value) => {
 window.setRemindStay = async (value) => {
   await pywebview.api.set_setting('remind_stay', value);
 };
+// 提醒声音：默认开；关掉后只影响提醒，试听按钮不受影响
+window.toggleRemindSound = async (el) => {
+  const on = !el.classList.contains('on');
+  await pywebview.api.set_setting('remind_sound', on);
+  el.classList.toggle('on', on);
+  if (on) window.playTestSound();
+};
+window.playTestSound = () => {
+  if (window.pywebview && pywebview.api && pywebview.api.play_test_sound) {
+    pywebview.api.play_test_sound().catch(() => {});
+  }
+};
+// 免打扰时段：开关切换时把当前两个时间一起存；时间选择器改完自动保存
+window.toggleDnd = async (el) => {
+  const on = !el.classList.contains('on');
+  await pywebview.api.set_dnd(on, $('dndStart').value, $('dndEnd').value);
+  el.classList.toggle('on', on);
+  $('dndTimes').style.display = on ? 'flex' : 'none';
+};
+window.saveDndTimes = async () => {
+  const box = $('dndTimes');
+  if (!box || box.style.display === 'none') return;
+  await pywebview.api.set_dnd(true, $('dndStart').value, $('dndEnd').value);
+};
+$('content').addEventListener('change', e => {
+  if (e.target.id === 'dndStart' || e.target.id === 'dndEnd') window.saveDndTimes();
+});
 window.toggleAutoBackup = async (el) => {
   const info = await pywebview.api.get_backup_info();
   if (!info.enabled && !info.dir) {
@@ -1821,8 +1898,8 @@ document.addEventListener('mousedown', e => {
   if (!inDragRegion || noDrag) e.stopPropagation();
 });
 
-// 四角缩放：frameless 窗口没有系统边框可拖，四个角放了透明热区。
-// 按下后交给后端轮询光标改窗口大小（后端会夹住最小尺寸 900×600），
+// 八向缩放：frameless 窗口没有系统边框可拖，四角 + 四边都放了透明热区。
+// 按下后交给后端轮询光标改窗口大小（后端会夹住最小尺寸），
 // 这里不再自己算，否则会和 win32 的 SetWindowPos 打架。
 document.addEventListener('mousedown', e => {
   if (e.button !== 0) return;
@@ -1863,15 +1940,7 @@ window.tbDoubleClick = (e) => {
 // ---------- 初始化 ----------
 window.addEventListener('pywebviewready', () => {
   render();
-  if (window.pywebview && pywebview.api && pywebview.api.win_is_max) {
-    pywebview.api.win_is_max().then(max => tbSyncMaxIcon(!!max)).catch(() => {});
-    // 用户也可能用 Win+↑ / 拖动还原 / 贴边分屏改变最大化状态，每秒对一次，
-    // 保证拖动分支用的是真实状态（窗口不可见时不必查）
-    setInterval(() => {
-      if (document.hidden) return;
-      pywebview.api.win_is_max().then(max => tbSyncMaxIcon(!!max)).catch(() => {});
-    }, 1000);
-  }
+  syncMaxFromWindow();
 });
 render();
 moveScopeThumb(state.scope, false); // 首屏高亮块对准「今天」，无动画
