@@ -138,11 +138,13 @@ body.is-max .rs-handle { display:none; }
 .nav.collapsed .nav-item.active,
 .nav.collapsed .nav-item:hover { background:transparent; }
 .nav.collapsed .nav-item::before {
-  content:''; position:absolute; left:0; top:0; width:43px; height:43px;
+  content:''; position:absolute; left:1.5px; top:0; width:43px; height:43px;
   border-radius:var(--radius); z-index:0; pointer-events:none;
 }
-.nav.collapsed .nav-item.active::before { background:var(--accent); }
-.nav.collapsed .nav-item:hover::before { background:rgba(128,128,128,.12); }
+/* 激活项悬停仍保持蓝底，不要被下面的灰色 hover 覆盖 */
+.nav.collapsed .nav-item.active::before,
+.nav.collapsed .nav-item.active:hover::before { background:var(--accent); }
+.nav.collapsed .nav-item:not(.active):hover::before { background:rgba(128,128,128,.12); }
 .nav.collapsed .nav-item > * { position:relative; z-index:1; }
 .nav-item .lbl { transition: opacity .12s; }
 .nav.collapsed .nav-item .lbl { opacity:0; }
