@@ -64,6 +64,49 @@ def app_dir():
 DB_PATH = os.path.join(app_dir(), "remindme.db")
 SETTINGS_PATH = os.path.join(app_dir(), "settings.json")
 LOG_PATH = os.path.join(app_dir(), "runtime.log")
+NOSANDBOX_FLAG = os.path.join(app_dir(), "webview2_nosandbox.flag")
+# 存在这个文件就关掉 GPU 硬件加速（软件渲染），GPU 进程能省一百多 MB
+NOGPU_FLAG = os.path.join(app_dir(), "webview2_nogpu.flag")
+
+
+def patch_webview2_args():
+    """给 WebView2 追加启动参数（必须在 create_window 之前调用）。
+
+    pywebview 在 EdgeChrome.__init__ 里写死了 AdditionalBrowserArguments，环境变量
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 会被它覆盖，所以只能从
+    CoreWebView2CreationProperties 这层拦截：子类化后重写 __setattr__，赋值时拼上去。
+
+    两个开关文件（都在 %LOCALAPPDATA%\\RemindMe 下，删掉即恢复默认）：
+    - webview2_nosandbox.flag → --no-sandbox：这台机器上渲染进程沙箱起不来，不放行
+      就没有 renderer 进程，窗口一片空白（页面和 pywebview 桥接都不可用）
+    - webview2_nogpu.flag → --disable-gpu：关掉硬件加速，GPU 进程从 ~290MB 降到
+      ~110MB，代价是滚动和动画改走软件光栅化
+    """
+    if sys.platform != "win32":
+        return
+    extra = []
+    if os.path.exists(NOSANDBOX_FLAG):
+        extra.append("--no-sandbox")
+    if os.path.exists(NOGPU_FLAG):
+        extra.append("--disable-gpu")
+    # 调试用：临时追加参数，例如 REMINDME_WV_ARGS="--disable-gpu"
+    extra += os.environ.get("REMINDME_WV_ARGS", "").split()
+    if not extra:
+        return
+    try:
+        import webview.platforms.edgechromium as ec
+        base = ec.CoreWebView2CreationProperties
+
+        class _Props(base):
+            def __setattr__(self, name, value):
+                if name == "AdditionalBrowserArguments" and isinstance(value, str):
+                    value = (value + " " + " ".join(extra)).strip()
+                base.__setattr__(self, name, value)
+
+        ec.CoreWebView2CreationProperties = _Props
+        _log("WebView2 追加启动参数：" + " ".join(extra))
+    except Exception as e:
+        _log(f"追加 WebView2 启动参数失败：{e}")
 
 def _log(msg):
     try:
@@ -3092,6 +3135,8 @@ def main():
     if not instance_lock:
         return
     _log("单实例锁已获取")
+    # 必须在创建任何窗口之前：给 WebView2 追加启动参数（--no-sandbox / --disable-gpu）
+    patch_webview2_args()
 
     # 首次打开窗口 = 屏幕工作区的 3/4；四角缩放的最小尺寸 = 工作区的一半。
     # 这里量到的还是 DPI 未感知的逻辑像素（pywebview 要到 start() 才 SetProcessDPIAware），
