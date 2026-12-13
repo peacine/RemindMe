@@ -131,9 +131,19 @@ body.is-max .rs-handle { display:none; }
 .nav-item.active .badge { background:rgba(255,255,255,.25); }
 .nav-spacer { flex:1; }
 /* 收起态：菜单项保持原尺寸、原 padding，只由侧栏裁切，图标位置不动＝直接平移。
-   侧栏 padding 与展开态一致(12px)，图标 x 不变；标记从右端挪到图标右上角，
-   数字用 font-size:0 淡出，DOM 不动。 */
+   侧栏 padding 与展开态一致(12px)，图标 x 不变。蓝底不能再用整项背景
+   （会被侧栏裁平右边），改由伪元素画成独立的 43x43 圆角矩形，正好落在内容区。
+   标记从右端挪到图标右上角，数字用 font-size:0 淡出，DOM 不动。 */
 .nav.collapsed .nav-item { width:172px; position:relative; }
+.nav.collapsed .nav-item.active,
+.nav.collapsed .nav-item:hover { background:transparent; }
+.nav.collapsed .nav-item::before {
+  content:''; position:absolute; left:0; top:0; width:43px; height:43px;
+  border-radius:var(--radius); z-index:0; pointer-events:none;
+}
+.nav.collapsed .nav-item.active::before { background:var(--accent); }
+.nav.collapsed .nav-item:hover::before { background:rgba(128,128,128,.12); }
+.nav.collapsed .nav-item > * { position:relative; z-index:1; }
 .nav-item .lbl { transition: opacity .12s; }
 .nav.collapsed .nav-item .lbl { opacity:0; }
 .nav.collapsed .nav-item .badge {
