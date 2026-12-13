@@ -25,6 +25,8 @@ import webview
 import pystray
 from PIL import Image, ImageDraw
 
+from version import __version__ as APP_VERSION
+
 # ---------------- 图标 ----------------
 def draw_bell_icon(size=64):
     """橙红圆角底 + 白色铃铛；以 4x 分辨率绘制后缩小，保证小尺寸也平滑。"""
@@ -68,6 +70,7 @@ def _log(msg):
         print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}")
     except Exception:
         pass
+
 
 def setup_logging():
     """无控制台 exe：把 stdout/stderr 和未捕获异常落到本地日志，便于事后定位。"""
@@ -138,6 +141,26 @@ def work_area():
         pass
     w, h = screen_size()
     return (0, 0, w, h)
+
+def system_prefers_dark():
+    """Windows 当前是否为深色模式（AppsUseLightTheme=0）。读不到就按浅色处理。"""
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        winreg.CloseKey(key)
+        return int(value) == 0
+    except Exception:
+        return False
+
+def resolved_theme():
+    """把设置里的 system/light/dark 解析成实际生效的 light/dark。"""
+    pref = load_settings().get("theme", "system")
+    if pref in ("light", "dark"):
+        return pref
+    return "dark" if system_prefers_dark() else "light"
 
 def res_path(rel):
     if getattr(sys, "frozen", False):
@@ -1319,6 +1342,8 @@ class Api:
             u.ShowWindow(ctypes.c_void_p(hwnd), 9 if was_max else 3)  # SW_RESTORE / SW_MAXIMIZE
             # SW_MAXIMIZE 会把窗口提到最前，顺手确认它没被塞进置顶层
             clear_topmost(hwnd, "最大化切换")
+            # 立刻切窗口圆角（不等后台监听那一轮），最大化不留圆弧、还原恢复圆角
+            sync_window_corner(hwnd)
             if not was_max:
                 # 系统偶尔不认 MaximizedBounds（例如刚换过任务栏位置），兜底摆正
                 fit_maximized_window(self._app.window)
@@ -1572,7 +1597,9 @@ class Api:
         for t in rows:
             if (t.get("start_at") or "").startswith(today) or (t.get("due_at") or "").startswith(today):
                 n_today += 1
-        return {"active": len(rows), "today": n_today}
+        # theme 一起返回：菜单窗口常驻隐藏，靠这次刷新同步应用主题，
+        # 避免系统深色但应用设成浅色时菜单配色对不上
+        return {"active": len(rows), "today": n_today, "theme": resolved_theme()}
 
     def tray_action(self, action):
         self._app.hide_tray_menu()
@@ -1653,6 +1680,10 @@ class Api:
 
     def db_path(self):
         return DB_PATH
+
+    def app_version(self):
+        """界面「关于」显示的版本号：与 exe 文件属性同源（version.py）。"""
+        return APP_VERSION
 
     def _choose_open_path(self):
         """打开文件对话框选择备份文件（UI 线程）。"""
@@ -1740,6 +1771,18 @@ class Api:
 
     def set_backup_dir(self, path):
         s = load_settings(); s["backup_dir"] = self._normalize_dir(path); save_settings(s)
+
+    def open_backup_dir(self):
+        """设置页「打开」按钮：用资源管理器打开当前自动备份目录。"""
+        s = load_settings()
+        d = self._normalize_dir(s.get("backup_dir", ""))
+        if not d or not os.path.isdir(d):
+            return {"ok": False, "msg": "备份目录还不存在，先开启自动备份或选择目录"}
+        try:
+            os.startfile(d)
+            return {"ok": True, "msg": ""}
+        except Exception as e:
+            return {"ok": False, "msg": "打开目录失败：%s" % e}
 
     def set_auto_backup(self, enabled):
         s = load_settings(); s["auto_backup"] = bool(enabled); save_settings(s)
@@ -2134,8 +2177,9 @@ class App:
                 pass
 
     def setup_tray(self):
-        # 右键不再用系统原生菜单：改成自绘的 Fluent 风格弹出窗（web/tray.html），
-        # 样式与 WorkBuddy 的托盘菜单一致：圆角卡片 + 头部信息 + 带图标的分组条目。
+        # 右键不用系统原生菜单（原生菜单没法带待办摘要），改成自绘弹出窗（web/tray.html）。
+        # 样式照 WorkBuddy 的托盘右键：纯色卡片、无头部大图、无菜单图标、条目紧凑 32px，
+        # 圆角由窗口本身裁（Win11 DWM），不再用灰底 + 外边距伪造阴影。
         # 左键仍是唤起主窗口，右键在这里接管并交给 open_tray_menu()。
         app = self
 
@@ -2172,7 +2216,8 @@ class App:
                 _log(f"托盘菜单取窗口句柄失败: {e}")
                 return
         scale = float(dpi) / 96.0
-        mw, mh = int(236 * scale), int(276 * scale)
+        # 内容实测 173 CSS px（4+摘要 26+3 项 96+分隔 9+退出 32+边框），留 1px 余量
+        mw, mh = int(176 * scale), int(174 * scale)
         u.GetCursorPos(ctypes.byref(pt))
         sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
         x = max(0, min(pt.x - mw + 8, sw - mw))
@@ -2187,6 +2232,13 @@ class App:
             return
         # 再挪到光标处；SWP_NOZORDER | SWP_NOACTIVATE，不再带 SWP_SHOWWINDOW
         u.SetWindowPos(hwnd, None, x, y, mw, mh, 0x0004 | 0x0010)
+        # Win11 给窗口自己裁 8px 圆角（DWMWA_WINDOW_CORNER_PREFERENCE=33 / DWMWCP_ROUND=2）；
+        # Win10 上调用只返回错误码，无副作用，菜单退化成直角矩形。
+        try:
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 33, ctypes.byref(ctypes.c_int(2)), ctypes.sizeof(ctypes.c_int))
+        except Exception:
+            pass
         try:
             self.tray_win.evaluate_js("refreshTrayMenu()")
         except Exception:
@@ -2646,6 +2698,57 @@ def prepare_frameless(window):
         _log(f"关闭 Mica 失败：{e}")
     # 主窗口是普通窗口，创建时可能被系统临时放到置顶层，先退回来
     clear_topmost(hwnd, "启动")
+    sync_window_corner(hwnd)
+
+
+# DWMWA_WINDOW_CORNER_PREFERENCE = 33（Win11 22000+）
+# 0=交给系统决定（浮动时圆角、最大化时直角） 1=不圆角 2=圆角 3=小圆角
+DWMWCP_DEFAULT = 0
+DWMWCP_DONOTROUND = 1
+# DWMWA_BORDER_COLOR = 34（Win11 22000+）：0xFFFFFFFE=不画边框 0xFFFFFFFF=默认
+DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
+DWMWA_COLOR_NONE = 0xFFFFFFFE
+_CORNER_STATE = {}
+
+
+def sync_window_corner(hwnd):
+    """窗口贴满屏幕/工作区时去掉圆角和边框，别在四角留「圆角矩形」的痕迹。
+
+    无边框窗口只要系统没认成「最大化」（自己摆满工作区、全屏、瞬时吸附），
+    就会继续按普通窗口裁 8px 圆角、画 1px 边框，四角露出一道灰色圆弧。
+    判定同时看 IsZoomed 和「矩形是否贴满显示器/工作区」：
+    贴满 = 不圆角 + 不画边框；浮动 = 交回系统默认（Win11 圆角 / Win10 直角）。
+    """
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        u = ctypes.windll.user32
+        u.IsZoomed.restype = ctypes.c_int
+        u.IsZoomed.argtypes = [ctypes.c_void_p]
+        zoomed = bool(u.IsZoomed(ctypes.c_void_p(hwnd)))
+        filled = zoomed
+        if not filled:
+            try:
+                rects = _monitor_rects(hwnd)
+                cur = _win_rect(hwnd)
+                if rects and (_rect_close(cur, rects[0], 3) or _rect_close(cur, rects[1], 3)):
+                    filled = True   # 贴满整块显示器或整块工作区
+            except Exception:
+                filled = zoomed
+        want = ((DWMWCP_DONOTROUND, DWMWA_COLOR_NONE) if filled
+                else (DWMWCP_DEFAULT, DWMWA_COLOR_DEFAULT))
+        if _CORNER_STATE.get(hwnd) == want:
+            return
+        _CORNER_STATE[hwnd] = want   # Win10 上这两个属性会返回错误，但不必反复重试
+        dwm = ctypes.windll.dwmapi
+        corner = ctypes.c_int(want[0])
+        dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 33,
+                                  ctypes.byref(corner), ctypes.sizeof(corner))
+        border = ctypes.c_uint(want[1])
+        dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 34,
+                                  ctypes.byref(border), ctypes.sizeof(border))
+    except Exception:
+        pass
 
 
 def _window_hwnd(window):
@@ -2930,6 +3033,8 @@ def start_work_area_watcher(window, interval=0.25):
                     continue
                 if u.IsIconic(ctypes.c_void_p(hwnd)):
                     continue
+                # 最大化时把 DWM 圆角关掉，否则贴满工作区后四角会露出圆弧痕迹
+                sync_window_corner(hwnd)
                 area = _monitor_work_area(hwnd)
                 if not area:
                     continue
@@ -2999,10 +3104,12 @@ def main():
     app = App()
     api = Api(app)
     html = res_path(os.path.join("web", "index.html"))
+    # 窗口底色跟着主题走：深色用户启动时不会先闪一帧白底
+    bg = "#202020" if resolved_theme() == "dark" else "#F3F3F3"
     app.window = webview.create_window(
         APP_NAME, html, js_api=api,
         width=win_w, height=win_h, min_size=(MIN_WIN_W, MIN_WIN_H),
-        background_color="#F3F3F3", text_select=False,
+        background_color=bg, text_select=False,
         frameless=True, easy_drag=False)
     # 窗口第一次显示之前就摆好位置/尺寸、关掉 Mica：否则会先以默认矩形和带 Mica 的
     # 底色显示一帧，再被 shown 里的回调挪走/改色，视觉上就是「打开时闪一下」
@@ -3061,12 +3168,14 @@ def main():
         return False
     app.remind_win.events.closing += on_remind_closing
 
-    # 托盘右键自绘菜单：无边框、置顶、初始隐藏的小窗，右键时由 open_tray_menu() 定位并显示
+    # 托盘右键自绘菜单：无边框、置顶、初始隐藏的小窗，右键时由 open_tray_menu() 定位并显示。
+    # 底色跟着主题走，深色模式下不闪白。
     tray_html = res_path(os.path.join("web", "tray.html"))
+    tray_bg = "#2C2C2C" if resolved_theme() == "dark" else "#FFFFFF"
     app.tray_win = webview.create_window(
         "托盘菜单", tray_html, js_api=api,
-        width=236, height=276, frameless=True, on_top=True, hidden=True,
-        resizable=False, background_color="#FFFFFF", text_select=False)
+        width=176, height=174, frameless=True, on_top=True, hidden=True,
+        resizable=False, background_color=tray_bg, text_select=False)
     def on_tray_menu_closing():
         app.hide_tray_menu()
         return False

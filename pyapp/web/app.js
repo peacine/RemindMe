@@ -57,6 +57,34 @@ function toast(title, msg, important) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
+// ---------- 主题 ----------
+// 偏好三档：system / light / dark；实际生效值放在 <html data-theme>，CSS 只认它。
+// 首屏已由 index.html 里的内联脚本按 localStorage 先定一次，这里负责和 settings.json 对齐。
+const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
+function themePref() {
+  return document.documentElement.dataset.themePref || 'system';
+}
+function resolveTheme(pref) {
+  if (pref === 'dark' || pref === 'light') return pref;
+  return darkMq.matches ? 'dark' : 'light';
+}
+function applyTheme(pref) {
+  const p = pref === 'dark' || pref === 'light' ? pref : 'system';
+  document.documentElement.dataset.themePref = p;
+  document.documentElement.dataset.theme = resolveTheme(p);
+  try { localStorage.setItem('themePref', p); } catch (e) {}
+}
+window.setTheme = async (value) => {
+  const p = value === 'dark' || value === 'light' ? value : 'system';
+  await pywebview.api.set_setting('theme', p);
+  applyTheme(p);
+  toast('主题', p === 'system' ? '已改为跟随系统' : p === 'dark' ? '已切换为深色' : '已切换为浅色', true);
+};
+// 跟随系统时，Windows 切换深浅色要实时跟过去
+darkMq.addEventListener('change', () => {
+  if (themePref() === 'system') applyTheme('system');
+});
+
 // ---------- 导航 ----------
 document.querySelectorAll('.nav-item').forEach(el => {
   el.addEventListener('click', () => {
@@ -77,6 +105,27 @@ document.querySelectorAll('.nav-item').forEach(el => {
 window.setPage = (page) => {
   const el = document.querySelector('.nav-item[data-page="' + page + '"]');
   if (el) el.click();
+};
+
+// ---------- 侧边栏折叠 ----------
+// 底部箭头按钮切换「全宽 ↔ 图标栏」：宽度交给 .nav.collapsed 的 CSS 过渡，
+// 文字由 .lbl 整块隐藏，徽标在收起态变成图标右上角的红点
+function applyNavCollapsed(collapsed) {
+  const nav = $('nav');
+  if (!nav) return;
+  nav.classList.toggle('collapsed', !!collapsed);
+  const btn = $('navToggle');
+  if (btn) {
+    btn.textContent = collapsed ? '»' : '«';
+    btn.title = collapsed ? '展开侧栏' : '收起侧栏';
+  }
+}
+window.toggleNav = () => {
+  const nav = $('nav');
+  if (!nav) return;
+  const collapsed = !nav.classList.contains('collapsed');
+  applyNavCollapsed(collapsed);
+  try { pywebview.api.set_setting('nav_collapsed', collapsed); } catch (e) {}
 };
 
 // ---------- 待办页 今天/本周/全部 切换（按 start_at 判定）----------
@@ -233,7 +282,7 @@ async function render() {
 }
 
 // ---------- 归档树（年 → 周/月 → 待办） ----------
-// 「周/月」滑块的位置 + 文字高亮：只改 transform 和 class，不重建 DOM，滑块才会滑过去
+// 「周/月」蓝底滑块：只改 transform 和文字 class，不重建 DOM，滑块才会滑过去
 function syncAtMode(mode) {
   const bar = $('atbarSlot');
   if (!bar) return;
@@ -1637,11 +1686,11 @@ async function saveHotkey(action, combo) {
     const msg = (r && r.error) || '请换一个组合再试';
     toast('快捷键没改成', msg, true);
     hkHint(msg, true);
-    renderSettings();
+    renderSettings(true);
     return;
   }
   toast('快捷键已更新', hkLabel(r.combo), true);
-  renderSettings();
+  renderSettings(true);
 }
 window.resetHotkeys = async function () {
   let r = null;
@@ -1649,7 +1698,7 @@ window.resetHotkeys = async function () {
   catch (e) { r = { ok: false, error: String(e) }; }
   if (r && r.ok) toast('已恢复默认快捷键', '', true);
   else toast('部分快捷键未能注册', (r && r.error) || '', true);
-  renderSettings();
+  renderSettings(true);
 };
 
 // ---------- 设置页 ----------
@@ -1659,11 +1708,15 @@ function backupKeepLabel(days) {
   if (n % 30 === 0 && n >= 30) return (n / 30) + ' 个月';
   return n + ' 天';
 }
-async function renderSettings() {
+async function renderSettings(keepScroll) {
+  // 局部操作（改备份保留、切自动备份）会重渲染整页，这里保住滚动位置，
+  // 否则用户滚到下面改一项，页面会瞬间弹回顶部
+  const scroller = $('content');
+  const keepTop = keepScroll ? scroller.scrollTop : 0;
   closeWinSelect();
   // 这些读取互不依赖，并行发起，减少 JS ↔ Python 桥接的串行等待
   const [auto, path, closeActionRaw, remindStayRaw, backupInfo, hotkeys,
-         dndOnRaw, dndStartRaw, dndEndRaw, soundRaw] = await Promise.all([
+         dndOnRaw, dndStartRaw, dndEndRaw, soundRaw, themeRaw, appVersionRaw] = await Promise.all([
     pywebview.api.get_autostart(),
     pywebview.api.db_path(),
     pywebview.api.get_setting('close_action'),
@@ -1673,74 +1726,111 @@ async function renderSettings() {
     pywebview.api.get_setting('dnd_enabled'),
     pywebview.api.get_setting('dnd_start'),
     pywebview.api.get_setting('dnd_end'),
-    pywebview.api.get_setting('remind_sound')
+    pywebview.api.get_setting('remind_sound'),
+    pywebview.api.get_setting('theme'),
+    pywebview.api.app_version()
   ]);
   const closeAction = closeActionRaw || 'tray';
   const remindStay = remindStayRaw || 'sticky';
   const dndOn = !!dndOnRaw, dndStart = dndStartRaw || '22:00', dndEnd = dndEndRaw || '08:00';
   const soundOn = soundRaw !== false;
+  const themeValue = themeRaw || 'system';
+  // 版本号来自后端的 version.py（与 exe 文件属性同源），取不到就只显示名字
+  const appVersion = String(appVersionRaw || '').trim();
+  const aboutName = appVersion ? 'RemindMe v' + appVersion : 'RemindMe';
   const bkKeep = backupInfo.keep || 30;
-  const bkKeepDesc = '每天检查一次，超过保留时长的自动备份会被删除';
+  // 后端已经返回了备份时间/份数，之前只在界面上显示了开关和目录，这里补上
+  const bkMeta = backupInfo.enabled ? [
+    backupInfo.last ? '上次备份 ' + backupInfo.last : '还没有备份记录',
+    backupInfo.count
+      ? `已有 ${backupInfo.count} 份` + (backupInfo.oldest ? `（最早 ${backupInfo.oldest}）` : '')
+      : '',
+    backupInfo.next ? '下次约 ' + backupInfo.next : ''
+  ].filter(Boolean).join(' · ') : '';
+  const bkKeepDesc = '超过保留时长的备份，会在每天检查时清理';
   const bkDirDesc = backupInfo.dir
     ? `<span class="bk-path">${esc(backupInfo.dir)}</span>`
     : '自动备份文件保存的位置';
-  $('content').innerHTML = `<div class="settings">
+  scroller.innerHTML = `<div class="settings">
+    <div class="section">
+      <h3>外观</h3>
+      <div class="set-row">
+        <div class="info"><div class="t">主题</div><div class="d">跟随系统时，随 Windows 的深浅色设置自动切换</div></div>
+        ${winSelectHtml('themeSel', {
+          value: themeValue,
+          options: [
+            { value: 'system', label: '跟随系统' },
+            { value: 'light', label: '浅色' },
+            { value: 'dark', label: '深色' }
+          ],
+          onChange: 'setTheme'
+        })}
+      </div>
+    </div>
     <div class="section">
       <h3>常规</h3>
       <div class="set-row">
-        <div class="info"><div class="t">开机自动启动</div><div class="d">登录 Windows 后自动在托盘运行</div></div>
-        <div class="toggle ${auto?'on':''}" onclick="toggleAutostart(this)"></div>
+        <div class="info"><div class="t">开机自动启动</div><div class="d">登录 Windows 后自动在托盘静默启动</div></div>
+        <button type="button" class="toggle ${auto?'on':''}" role="switch" aria-checked="${auto?'true':'false'}" aria-label="开机自动启动" onclick="toggleAutostart(this)"></button>
       </div>
       <div class="set-row">
-        <div class="info"><div class="t">关闭窗口时</div><div class="d">点右上角 × 关闭主窗口时的行为</div></div>
+        <div class="info"><div class="t">关闭窗口时</div><div class="d">点击标题栏的 × 时执行的动作</div></div>
         ${winSelectHtml('closeAction', {
           value: closeAction,
           options: [
-            { value: 'tray', label: '最小化到托盘' },
-            { value: 'quit', label: '直接退出程序' }
+            { value: 'tray', label: '隐藏到托盘' },
+            { value: 'quit', label: '退出程序' }
           ],
           onChange: 'setCloseAction'
         })}
       </div>
+    </div>
+    <div class="section">
+      <h3>提醒</h3>
       <div class="set-row">
-        <div class="info"><div class="t">提醒停留</div><div class="d">提醒弹出后如何消失；关闭或 10 秒自动消失都会在 1 小时后再提醒</div></div>
+        <div class="info"><div class="t">提醒停留</div><div class="d">提醒窗怎么消失；没处理的会在 1 小时后再提醒一次</div></div>
         ${winSelectHtml('remindStay', {
           value: remindStay,
           options: [
-            { value: 'flash', label: '置顶 10 秒后自动消失' },
-            { value: 'sticky', label: '一直置顶（手动关闭）' }
+            { value: 'flash', label: '10 秒后自动消失' },
+            { value: 'sticky', label: '一直显示，手动关闭' }
           ],
           onChange: 'setRemindStay'
         })}
       </div>
       <div class="set-row">
-        <div class="info"><div class="t">提醒声音</div><div class="d">提醒弹出时播放一声轻提示音</div></div>
-        <div style="display:flex;align-items:center;gap:8px">
+        <div class="info"><div class="t">提醒声音</div><div class="d">提醒弹出时播放提示音</div></div>
+        <div class="row-actions">
           <button class="btn" onclick="playTestSound()">试听</button>
-          <div class="toggle ${soundOn?'on':''}" onclick="toggleRemindSound(this)"></div>
+          <button type="button" class="toggle ${soundOn?'on':''}" role="switch" aria-checked="${soundOn?'true':'false'}" aria-label="提醒声音" onclick="toggleRemindSound(this)"></button>
         </div>
       </div>
-      <div class="set-row" style="flex-wrap:wrap">
-        <div class="info"><div class="t">免打扰时段</div><div class="d">时段内到期提醒不弹窗，结束后合并推送；支持跨零点</div></div>
-        <div class="toggle ${dndOn?'on':''}" onclick="toggleDnd(this)"></div>
-        <div id="dndTimes" style="display:${dndOn?'flex':'none'};align-items:center;gap:8px;width:100%;padding-left:2px;margin-top:2px">
-          <span style="font-size:12px;color:var(--text3)">从</span>
+      <div class="set-row wrap">
+        <div class="info"><div class="t">免打扰时段</div><div class="d">时段内到点的待办不弹窗，时段结束后一起提醒，可跨零点</div></div>
+        <button type="button" class="toggle ${dndOn?'on':''}" role="switch" aria-checked="${dndOn?'true':'false'}" aria-label="免打扰时段" onclick="toggleDnd(this)"></button>
+        <div id="dndTimes" class="dnd-times" style="display:${dndOn?'flex':'none'}">
+          <span class="dnd-tip">从</span>
           ${timeFieldHtml('dndStart', dndStart)}
-          <span style="font-size:12px;color:var(--text3)">到</span>
+          <span class="dnd-tip">到</span>
           ${timeFieldHtml('dndEnd', dndEnd)}
-          <span style="font-size:11px;color:var(--text3);margin-left:2px">选完自动保存</span>
+          <span class="dnd-tip">改完自动保存</span>
         </div>
       </div>
     </div>
     <div class="section">
       <h3>数据管理</h3>
       <div class="set-row">
-        <div class="info"><div class="t">自动备份</div><div class="d">每小时自动备份一次</div></div>
-        <div class="toggle ${backupInfo.enabled?'on':''}" onclick="toggleAutoBackup(this)"></div>
+        <div class="info">
+          <div class="t">自动备份</div><div class="d">每小时自动备份一次</div>
+          ${bkMeta ? `<div class="backup-meta">${esc(bkMeta)}</div>` : ''}
+        </div>
+        <button type="button" class="toggle ${backupInfo.enabled?'on':''}" role="switch" aria-checked="${backupInfo.enabled?'true':'false'}" aria-label="自动备份" onclick="toggleAutoBackup(this)"></button>
       </div>
       <div class="set-row" id="backupDirRow" style="${backupInfo.enabled?'':'display:none'}">
         <div class="info"><div class="t">备份目录</div><div class="d">${bkDirDesc}</div></div>
-        <button class="btn" onclick="chooseBackupDir()">选择目录</button>
+        <div class="row-actions">
+          <button class="btn small" onclick="chooseBackupDir()">更改</button>
+        </div>
       </div>
       <div class="set-row" id="backupKeepRow" style="${backupInfo.enabled?'':'display:none'}">
         <div class="info"><div class="t">备份保留</div><div class="d">${bkKeepDesc}</div></div>
@@ -1759,19 +1849,20 @@ async function renderSettings() {
         })}
       </div>
       <div class="set-row">
-        <div class="info"><div class="t">备份数据</div><div class="d">把所有待办和归档导出为 .db 文件保存到本机</div></div>
-        <button class="btn" onclick="backupData()">备份</button>
+        <div class="info"><div class="t">备份数据</div><div class="d">把全部待办和归档导出成一个 .db 文件</div></div>
+        <button class="btn" onclick="backupData()">立即备份</button>
       </div>
+      <div class="set-sep"></div>
       <div class="set-row">
-        <div class="info"><div class="t">恢复数据</div><div class="d">从 .db 备份恢复，恢复前会自动备份当前数据</div></div>
-        <button class="btn" onclick="restoreData()">恢复</button>
+        <div class="info"><div class="t">恢复数据</div><div class="d">从 .db 备份恢复，覆盖当前全部数据；覆盖前会先备份现在这份</div></div>
+        <button class="btn danger" onclick="restoreData()">覆盖恢复</button>
       </div>
       <div id="dataStatus" class="data-status"></div>
     </div>
     <div class="section">
       <h3>快捷键</h3>
       <div class="set-row">
-        <div class="info"><div class="t">新建待办</div><div class="d">点右侧按钮后直接按下想要的组合键；组合里必须带 Ctrl / Shift / Alt / Win</div></div>
+        <div class="info"><div class="t">新建待办</div><div class="d">点右侧按钮，再按下想要的组合键；须包含 Ctrl / Shift / Alt / Win</div></div>
         ${hkBtnHtml('new', hotkeys)}
       </div>
       <div class="set-row">
@@ -1779,15 +1870,16 @@ async function renderSettings() {
         ${hkBtnHtml('toggle', hotkeys)}
       </div>
       <div class="set-row" style="padding-bottom:0">
-        <div class="info"><div class="hk-hint" id="hkHint">录制时按 Esc 取消；改完立即生效，不用重启。</div></div>
+        <div class="info"><div class="hk-hint" id="hkHint">按 Esc 取消 · 改完立即生效</div></div>
         <button class="btn" onclick="resetHotkeys()">恢复默认</button>
       </div>
     </div>
     <div class="section">
       <h3>关于</h3>
-      <div class="path">RemindMe v1.1 · 数据仅保存在本机，不联网上传<br>数据库位置：${esc(path)}</div>
+      <div class="path">${esc(aboutName)} · 数据只存在本机，不联网上传<br>数据文件：${esc(path)}</div>
     </div>
   </div>`;
+  if (keepTop) scroller.scrollTop = keepTop;
 }
 window.backupData = async () => {
   const r = await pywebview.api.backup();
@@ -1795,7 +1887,7 @@ window.backupData = async () => {
   $('dataStatus').className = 'data-status ' + (r.ok ? 'ok' : 'err');
 };
 window.restoreData = () => {
-  askConfirm('恢复数据', '将从备份文件恢复数据，覆盖当前所有待办和归档（覆盖前会自动备份当前数据）。确定继续吗？', async () => {
+  askConfirm('恢复数据', '会覆盖当前全部待办和归档，覆盖前先备份现在这份。确定恢复吗？', async () => {
     const r = await pywebview.api.restore_data();
     if (r.ok) {
       // 恢复后重新触发迁移并刷新界面
@@ -1811,6 +1903,7 @@ window.restoreData = () => {
 window.toggleAutostart = async (el) => {
   const on = await pywebview.api.toggle_autostart();
   el.classList.toggle('on', on);
+  el.setAttribute('aria-checked', on ? 'true' : 'false');
   toast('开机自启', on ? '已开启' : '已关闭');
 };
 window.setCloseAction = async (value) => {
@@ -1824,6 +1917,7 @@ window.toggleRemindSound = async (el) => {
   const on = !el.classList.contains('on');
   await pywebview.api.set_setting('remind_sound', on);
   el.classList.toggle('on', on);
+  el.setAttribute('aria-checked', on ? 'true' : 'false');
   if (on) window.playTestSound();
 };
 window.playTestSound = () => {
@@ -1836,6 +1930,7 @@ window.toggleDnd = async (el) => {
   const on = !el.classList.contains('on');
   await pywebview.api.set_dnd(on, $('dndStart').value, $('dndEnd').value);
   el.classList.toggle('on', on);
+  el.setAttribute('aria-checked', on ? 'true' : 'false');
   $('dndTimes').style.display = on ? 'flex' : 'none';
 };
 window.saveDndTimes = async () => {
@@ -1856,22 +1951,28 @@ window.toggleAutoBackup = async (el) => {
   }
   const on = await pywebview.api.set_auto_backup(!info.enabled);
   el.classList.toggle('on', on);
+  el.setAttribute('aria-checked', on ? 'true' : 'false');
   const row = $('backupDirRow');
   if (row) row.style.display = on ? '' : 'none';
   const irow = $('backupKeepRow');
   if (irow) irow.style.display = on ? '' : 'none';
-  renderSettings();
+  renderSettings(true);
 };
 window.setBackupKeep = async (value) => {
   const days = await pywebview.api.set_backup_keep(value);
-  toast('备份保留', '已改为保留最近 ' + backupKeepLabel(days) + '的备份', true);
-  renderSettings();
+  toast('备份保留', '最多保留 ' + backupKeepLabel(days) + '内的备份', true);
+  renderSettings(true);
 };
 window.chooseBackupDir = async () => {
   const dir = await pywebview.api.choose_backup_dir();
   if (!dir) return;
   await pywebview.api.set_backup_dir(dir);
-  renderSettings();
+  renderSettings(true);
+};
+window.openBackupDir = async () => {
+  // 入口已从设置页移除（备份目录只留「更改」），保留函数方便以后从别处调用
+  const r = await pywebview.api.open_backup_dir();
+  if (!r || !r.ok) toast('打不开备份目录', (r && r.msg) || '', true);
 };
 
 // ---------- 自绘标题栏 ----------
@@ -1938,7 +2039,10 @@ window.tbDoubleClick = (e) => {
 };
 
 // ---------- 初始化 ----------
-window.addEventListener('pywebviewready', () => {
+window.addEventListener('pywebviewready', async () => {
+  // settings.json 才是偏好的准绳：先把主题对齐，再渲染第一屏
+  try { applyTheme(await pywebview.api.get_setting('theme') || 'system'); } catch (e) {}
+  try { applyNavCollapsed(await pywebview.api.get_setting('nav_collapsed')); } catch (e) {}
   render();
   syncMaxFromWindow();
 });
