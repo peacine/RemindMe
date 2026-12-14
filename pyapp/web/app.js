@@ -583,15 +583,14 @@ window.atDeleteSelected = async () => {
 
 const REPEAT_LABEL = { daily:'每天', weekly:'每周', monthly:'每月' };
 // 状态色按一件事的推进顺序走：蓝（开始时间未到）→ 绿（进行中）→ 橙（今天到期）→ 红（已过期）。
-// 判定顺序：点过「开始中」→ 已过期 → 开始时间未到 → 今天到期 → 已开始 → 未开始。
-// 「进行中」优先于「已逾期」：提醒窗点完进行中后，主窗口必须立刻看到绿色状态，
-// 不能被红色逾期边框盖住；「今天到期」的橙色留给还没开始做的事项，起催办作用。
+// 判定顺序：已过期 → 开始时间未到 → 今天到期 → 进行中 → 未开始。
+// 「已逾期」优先于「进行中」：只要结束时间已过且未完成，就必须显示红色逾期，
+// 不能因为点过「进行中」而把逾期事实盖掉；「进行中」仍由标题上的绿色小徽章单独表达。
+// 无到期时间 / 日期非法的进行中事项没有逾期概念，仍显示绿色。
 function dueState(t) {
-  // 无到期时间的进行中事项也要显示绿色，所以放在 due_at 早退之前
-  if (t.in_progress) return { cls:'in-progress', tag:'' };
-  if (!t.due_at) return { cls:'', tag:'' };
+  if (!t.due_at) return t.in_progress ? { cls:'in-progress', tag:'' } : { cls:'', tag:'' };
   const due = new Date(t.due_at.replace(/-/g,'/'));
-  if (isNaN(due.getTime())) return { cls:'', tag:'' };
+  if (isNaN(due.getTime())) return t.in_progress ? { cls:'in-progress', tag:'' } : { cls:'', tag:'' };
   const now = new Date();
   const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate()+1).getTime();
   if (due.getTime() < now) return { cls:'overdue', tag:'已逾期' };
@@ -599,7 +598,7 @@ function dueState(t) {
   const hasStart = !!(start && !isNaN(start.getTime()));
   if (hasStart && start.getTime() > now.getTime()) return { cls:'not-started', tag:'' };
   if (due.getTime() < tomorrow) return { cls:'due-today', tag:'今天到期' };
-  if (hasStart) return { cls:'in-progress', tag:'' };
+  if (t.in_progress || hasStart) return { cls:'in-progress', tag:'' };
   return { cls:'not-started', tag:'' };
 }
 // 详情里的状态文案与卡片边框色保持同一套判定，避免「边框绿色、状态写待办」这种自相矛盾
