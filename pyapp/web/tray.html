@@ -55,6 +55,7 @@
   <div class="sep"></div>
   <div class="item" onclick="act('quit')">退出 RemindMe</div>
 </div>
+<script src="i18n.js"></script>
 <script>
 function act(action) {
   if (window.pywebview && pywebview.api) pywebview.api.tray_action(action);
@@ -69,10 +70,12 @@ window.refreshTrayMenu = async function () {
   try {
     const s = await pywebview.api.tray_summary();
     window.setTrayTheme(s.theme);
-    document.getElementById('sub').textContent =
-      s.active + ' 条待办 · 今日 ' + s.today + ' 条';
+    if (s.lang && s.lang !== I18N.lang()) { I18N.setLang(s.lang); I18N.reload(); return; }
+    document.getElementById('sub').textContent = I18N.lang() === 'en'
+      ? s.active + ' to-dos · ' + s.today + ' today'
+      : s.active + ' 条待办 · 今日 ' + s.today + ' 条';
   } catch (e) {
-    document.getElementById('sub').textContent = '待办提醒工具';
+    document.getElementById('sub').textContent = I18N.t('待办提醒工具');
   }
 };
 if (document.readyState === 'loading') {

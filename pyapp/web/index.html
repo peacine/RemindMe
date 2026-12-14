@@ -966,7 +966,7 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 <div class="overlay" id="completeOverlay">
   <div class="dialog" style="width:420px">
     <h2>标记完成</h2>
-    <div id="completeTodoName" style="font-size:13.5px;color:var(--text2);margin:2px 0 14px;word-break:break-word"></div>
+    <div id="completeTodoName" data-i18n-skip style="font-size:13.5px;color:var(--text2);margin:2px 0 14px;word-break:break-word"></div>
     <div class="field">
       <label>完成情况（可选）</label>
       <textarea id="fCompleteNotes" placeholder="记录本次完成情况，便于日后回顾（可留空）"></textarea>
@@ -1006,7 +1006,7 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 <div class="overlay" id="archiveNoteOverlay">
   <div class="dialog" style="width:420px">
     <h2>编辑完成情况</h2>
-    <div id="archiveNoteTitle" style="font-size:13.5px;color:var(--text2);margin:2px 0 14px;word-break:break-word"></div>
+    <div id="archiveNoteTitle" data-i18n-skip style="font-size:13.5px;color:var(--text2);margin:2px 0 14px;word-break:break-word"></div>
     <div class="field">
       <label>完成情况</label>
       <textarea id="fArchiveNote" placeholder="记录完成情况，便于日后回顾（可留空）"></textarea>
@@ -1047,7 +1047,7 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 <div class="cal-pop" id="calPopup">
   <div class="cal-head">
     <button type="button" class="cal-arrow" id="calPrev" title="上一个月">‹</button>
-    <button type="button" class="cal-period" id="calPeriod" onclick="switchCalView()" title="切换 日/月/年 视图">2026年 11月</button>
+    <button type="button" class="cal-period" id="calPeriod" onclick="switchCalView()" title="切换 日/月/年 视图">2026 / 11</button>
     <button type="button" class="cal-arrow" id="calNext" title="下一个月">›</button>
   </div>
   <div id="calBody"></div>
@@ -1061,6 +1061,7 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 </div>
 
 
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

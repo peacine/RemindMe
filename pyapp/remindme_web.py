@@ -149,7 +149,7 @@ def acquire_instance_lock():
         mutex = kernel32.CreateMutexW(None, True, "Local\\RemindMe_SingleInstance")
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
             user32 = ctypes.windll.user32
-            text = "RemindMe 已在运行，请查看屏幕右下角的系统托盘图标。"
+            text = L("RemindMe 已在运行，请查看屏幕右下角的系统托盘图标。")
             try:
                 user32.MessageBoxTimeoutW.argtypes = [
                     ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
@@ -225,6 +225,89 @@ def save_settings(s):
             json.dump(s, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+# ---------------- 多语言（后端可见文案） ----------------
+# 前端文案由 web/i18n.js 在 DOM 层统一翻译；这里只处理不经过页面的文案：
+# 系统通知、托盘摘要、文件对话框、以及作为 API 返回值弹到界面上的提示。
+_BACKEND_EN = {
+    "RemindMe 已在运行，请查看屏幕右下角的系统托盘图标。":
+        "RemindMe is already running. Look for the tray icon near the clock.",
+    "新建待办": "New to-do", "显示 / 隐藏窗口": "Show / hide window",
+    "快捷键不能为空": "Hotkey cannot be empty",
+    "只能包含一个主键（字母、数字或 F1~F24 等）": "Only one main key is allowed (letter, digit, F1–F24, etc.)",
+    "还差一个主键（字母、数字或 F1~F24 等）": "A main key is still required (letter, digit, F1–F24, etc.)",
+    "至少需要一个 Ctrl / Shift / Alt / Win 修饰键": "Include at least one Ctrl / Shift / Alt / Win modifier",
+    "不支持的按键：": "Unsupported key: ",
+    "未知的快捷键项": "Unknown hotkey action",
+    "与「": "Conflicts with \"", "」的快捷键重复": "\" hotkey",
+    "该组合可能被其他程序占用": "This combination may be used by another app",
+    "该组合已被其他程序占用，或系统不允许": "This combination is in use or not allowed by the system",
+    "以下快捷键未能注册：": "Could not register: ",
+    "全局热键线程未运行": "Global hotkey thread is not running",
+    "无法重新注册快捷键": "Could not re-register hotkeys",
+    "数据库文件 (*.db)": "Database files (*.db)",
+    "所有文件 (*.*)": "All files (*.*)",
+    "Excel 文件 (*.xlsx)": "Excel files (*.xlsx)",
+    "CSV 文件 (*.csv)": "CSV files (*.csv)",
+    "TXT 文件 (*.txt)": "Text files (*.txt)",
+    "Markdown 文件 (*.md)": "Markdown files (*.md)",
+    "JSON 文件 (*.json)": "JSON files (*.json)",
+    "PDF 文件 (*.pdf)": "PDF files (*.pdf)",
+    "标题": "Title", "备注": "Notes", "完成情况": "Completion note",
+    "开始时间": "Start time", "结束时间": "End time",
+    "完成时间": "Completed at", "创建时间": "Created at",
+    "归档": "Archive", "全部": "All", "本周": "This week", "本月": "This month",
+    "当前版本未内置 PDF 导出组件，请改用 Excel 或 TXT 导出":
+        "PDF export is not bundled in this build. Use Excel or TXT instead.",
+    "已取消": "Cancelled",
+    "已备份到 ": "Backed up to ",
+    "备份目录还不存在，先开启自动备份或选择目录": "Backup folder does not exist yet. Enable auto backup or choose a folder.",
+    "打开目录失败：": "Could not open folder: ",
+    "所选文件不是有效的 RemindMe 数据库": "Selected file is not a valid RemindMe database",
+    "备份已恢复，界面将重新加载": "Backup restored. The interface will reload.",
+    "已导出 ": "Exported ", " 的 ": " of ", " 条记录（": " items (",
+    "当前筛选范围内没有归档记录": "No archived items in the current filter",
+    "没有选中的归档记录": "No archived items selected",
+    "待办提醒": "To-do reminder",
+    "有 ": "You have ", " 条提醒需要处理": " reminders to handle",
+    "开始时间格式无效，应为 年-月-日 时:分": "Invalid start time. Expected YYYY-MM-DD HH:MM",
+    "结束时间格式无效，应为 年-月-日 时:分": "Invalid end time. Expected YYYY-MM-DD HH:MM",
+    "结束时间不能早于开始时间": "End time cannot be earlier than start time",
+    "完成失败：": "Could not complete: ",
+}
+
+
+def current_lang():
+    """界面语言：settings.json 的 language，缺省中文。"""
+    return "en" if load_settings().get("language") == "en" else "zh"
+
+
+def L(text):
+    """把后端用户可见文案翻成当前界面语言。"""
+    if current_lang() == "en":
+        return _BACKEND_EN.get(text, text)
+    return text
+
+
+def export_headers(count=7):
+    """导出文件的表头，跟随界面语言。"""
+    heads = [L(x) for x in ("标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间", "创建时间")]
+    return heads[:count]
+
+
+def export_done_msg(label, n, fmt):
+    """导出完成提示：整句按语言生成，避免拼接括号half-width/full-width 不一致。"""
+    if current_lang() == "en":
+        return "Exported %s: %d items (%s)" % (label, n, fmt.upper())
+    return "已导出 %s 的 %d 条记录（%s）" % (label, n, fmt.upper())
+
+
+def reminder_summary_msg(n):
+    if current_lang() == "en":
+        return "You have %d reminders to handle" % n
+    return "有 %d 条提醒需要处理" % n
+
 
 # ---------------- 免打扰时段 ----------------
 # settings.json:
@@ -403,7 +486,7 @@ def normalize_hotkey(combo):
     返回 (combo, err)：合法时 err 为空串；不合法时 combo 为 None。
     """
     if not isinstance(combo, str) or not combo.strip():
-        return None, "快捷键不能为空"
+        return None, L("快捷键不能为空")
     parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
     mods, key = [], None
     for p in parts:
@@ -413,13 +496,13 @@ def normalize_hotkey(combo):
         elif key is None:
             key = p
         else:
-            return None, "只能包含一个主键（字母、数字或 F1~F24 等）"
+            return None, L("只能包含一个主键（字母、数字或 F1~F24 等）")
     if key is None:
-        return None, "还差一个主键（字母、数字或 F1~F24 等）"
+        return None, L("还差一个主键（字母、数字或 F1~F24 等）")
     if not mods:
-        return None, "至少需要一个 Ctrl / Shift / Alt / Win 修饰键"
+        return None, L("至少需要一个 Ctrl / Shift / Alt / Win 修饰键")
     if vk_of(key) is None:
-        return None, "不支持的按键：%s" % key
+        return None, L("不支持的按键：") + str(key)
     order = [m for m in _MOD_KEYS if m in mods]   # 固定顺序，避免同一组合出现两种写法
     return "+".join(order + [key]), ""
 
@@ -1115,25 +1198,35 @@ def filter_label(flt):
     now = datetime.now()
     y = int(flt.get("year") or now.year)
     if kind == "all":
-        return "全部"
+        return L("全部")
     if kind == "this_week":
-        return "本周"
+        return L("本周")
     if kind == "this_month":
-        return "本月"
-    if kind == "this_year":
-        return f"{now.year}年"
-    if kind == "year":
-        return f"{y}年"
-    if kind == "month":
-        return f"{y}年{int(flt.get('month') or 1)}月"
-    if kind == "week":
-        return f"{y}年第{int(flt.get('week') or 1)}周"
-    return "归档"
+        return L("本月")
+    if current_lang() == "en":
+        if kind == "this_year":
+            return str(now.year)
+        if kind == "year":
+            return str(y)
+        if kind == "month":
+            return "Month %d %d" % (int(flt.get('month') or 1), y)
+        if kind == "week":
+            return "Week %d %d" % (int(flt.get('week') or 1), y)
+    else:
+        if kind == "this_year":
+            return f"{now.year}年"
+        if kind == "year":
+            return f"{y}年"
+        if kind == "month":
+            return f"{y}年{int(flt.get('month') or 1)}月"
+        if kind == "week":
+            return f"{y}年第{int(flt.get('week') or 1)}周"
+    return L("归档")
 
 def export_csv(items, path):
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间", "创建时间"])
+        w.writerow(export_headers())
         for t in items:
             w.writerow([t["title"], t["notes"] or "", t.get("complete_notes") or "",
                         t.get("start_at") or "", t["due_at"] or "",
@@ -1141,7 +1234,7 @@ def export_csv(items, path):
 
 def export_txt(items, path):
     """纯文本导出：字段用制表符分隔，便于复制到 Excel/记事本，中文不乱码。"""
-    lines = ["\t".join(["标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间", "创建时间"])]
+    lines = ["\t".join(export_headers())]
     for t in items:
         cells = [t["title"], t["notes"] or "", t.get("complete_notes") or "",
                  t.get("start_at") or "", t["due_at"] or "",
@@ -1154,7 +1247,7 @@ def export_txt(items, path):
 
 def export_markdown(items, path):
     """Markdown 表格导出；单元格里的换行转为 <br>，竖线转义，避免破坏表格。"""
-    head = ["标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间", "创建时间"]
+    head = export_headers()
     def cell(v):
         return str(v or "").replace("\\", "\\\\").replace("|", "\\|").replace("\r", " ").replace("\n", "<br>")
     lines = ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] * len(head)) + "|"]
@@ -1175,7 +1268,7 @@ def export_excel(items, path):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     wb = Workbook(); ws = wb.active; ws.title = "归档"
-    ws.append(["标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间", "创建时间"])
+    ws.append(export_headers())
     for c in ws[1]:
         c.font = Font(bold=True); c.fill = PatternFill("solid", fgColor="DDEBF7")
     for t in items:
@@ -1192,7 +1285,7 @@ def export_pdf(items, path):
     try:
         from reportlab.lib.pagesizes import A4, landscape
     except ImportError:
-        raise RuntimeError("当前版本未内置 PDF 导出组件，请改用 Excel 或 TXT 导出")
+        raise RuntimeError(L("当前版本未内置 PDF 导出组件，请改用 Excel 或 TXT 导出"))
     from reportlab.lib import colors
     from reportlab.lib.units import mm
     from reportlab.pdfbase import pdfmetrics
@@ -1200,7 +1293,7 @@ def export_pdf(items, path):
     from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
     pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
     doc = SimpleDocTemplate(path, pagesize=landscape(A4), leftMargin=15*mm, rightMargin=15*mm)
-    data = [["标题", "备注", "完成情况", "开始时间", "结束时间", "完成时间"]]
+    data = [export_headers(6)]
     for t in items:
         data.append([t["title"], (t["notes"] or "")[:50], (t.get("complete_notes") or "")[:40],
                      t.get("start_at") or "", t["due_at"] or "", t["completed_at"] or ""])
@@ -1251,15 +1344,15 @@ class Api:
             if data.get("start_at"):
                 start = self._db._ensure_dt(data["start_at"])
                 if start is None:
-                    return "开始时间格式无效，应为 年-月-日 时:分"
+                    return L("开始时间格式无效，应为 年-月-日 时:分")
                 data["start_at"] = start
             if data.get("due_at"):
                 due = self._db._ensure_dt(data["due_at"])
                 if due is None:
-                    return "结束时间格式无效，应为 年-月-日 时:分"
+                    return L("结束时间格式无效，应为 年-月-日 时:分")
                 data["due_at"] = due
             if start and due and due < start:
-                return "结束时间不能早于开始时间"
+                return L("结束时间不能早于开始时间")
             if data.get("id"):
                 self._db.update(data)
             else:
@@ -1277,7 +1370,7 @@ class Api:
         except Exception as e:
             # 完成是用户最核心的操作，异常要落到日志和返回值里，不能让前端弹窗卡住不关
             _log("完成待办失败（%s）：%s" % (tid, e))
-            return "完成失败：%s" % e
+            return L("完成失败：") + str(e)
         # 从桌面提醒浮窗点「确认完成」时，主窗口列表看不到任何变化（不会重新渲染），
         # 看起来就像「完成了却不归档」，所以完成后主动让主窗口刷新一次
         self._refresh_main()
@@ -1642,7 +1735,8 @@ class Api:
                 n_today += 1
         # theme 一起返回：菜单窗口常驻隐藏，靠这次刷新同步应用主题，
         # 避免系统深色但应用设成浅色时菜单配色对不上
-        return {"active": len(rows), "today": n_today, "theme": resolved_theme()}
+        return {"active": len(rows), "today": n_today,
+                "theme": resolved_theme(), "lang": current_lang()}
 
     def tray_action(self, action):
         self._app.hide_tray_menu()
@@ -1667,7 +1761,7 @@ class Api:
             saved = saved or DEFAULT_HOTKEYS[action]
             st = status.get(action) or {}
             out[action] = {
-                "label": label,
+                "label": L(label),
                 "combo": saved,
                 "default": DEFAULT_HOTKEYS[action],
                 # ok 表示这条设置当前真的注册上了（被别的程序占用时为 False）
@@ -1679,7 +1773,7 @@ class Api:
     def set_hotkey(self, action, combo):
         """改一项全局快捷键：校验 → 存盘 → 重新注册；注册失败则回滚。"""
         if action not in DEFAULT_HOTKEYS:
-            return {"ok": False, "error": "未知的快捷键项", "combo": combo}
+            return {"ok": False, "error": L("未知的快捷键项"), "combo": combo}
         norm, err = normalize_hotkey(combo)
         if err:
             return {"ok": False, "error": err, "combo": combo}
@@ -1687,7 +1781,7 @@ class Api:
         other = "toggle" if action == "new" else "new"
         other_norm, _ = normalize_hotkey(s.get("hotkey_" + other) or DEFAULT_HOTKEYS[other])
         if norm == (other_norm or DEFAULT_HOTKEYS[other]):
-            return {"ok": False, "error": "与「%s」的快捷键重复" % HOTKEY_LABELS[other],
+            return {"ok": False, "error": L("与「") + L(HOTKEY_LABELS[other]) + L("」的快捷键重复"),
                     "combo": norm}
         prev = s.get("hotkey_" + action) or DEFAULT_HOTKEYS[action]
         s["hotkey_" + action] = norm
@@ -1700,7 +1794,7 @@ class Api:
         save_settings(s)
         self._app.reload_hotkeys()
         return {"ok": False, "combo": prev,
-                "error": st.get("error") or "该组合可能被其他程序占用"}
+                "error": st.get("error") or L("该组合可能被其他程序占用")}
 
     def reset_hotkeys(self):
         """两项快捷键一起恢复默认。"""
@@ -1709,9 +1803,9 @@ class Api:
             s["hotkey_" + action] = combo
         save_settings(s)
         st = self._app.reload_hotkeys()
-        bad = [HOTKEY_LABELS[a] for a, v in st.items() if not v.get("ok")]
+        bad = [L(HOTKEY_LABELS[a]) for a, v in st.items() if not v.get("ok")]
         return {"ok": not bad, "hotkeys": self.get_hotkeys(),
-                "error": ("以下快捷键未能注册：" + "、".join(bad)) if bad else ""}
+                "error": (L("以下快捷键未能注册：") + "、".join(bad)) if bad else ""}
 
     def get_autostart(self):
         return is_autostart()
@@ -1734,7 +1828,7 @@ class Api:
         def show():
             return window.create_file_dialog(
                 webview.OPEN_DIALOG, allow_multiple=False,
-                file_types=('数据库文件 (*.db)', '所有文件 (*.*)'))
+                file_types=(L("数据库文件 (*.db)"), L("所有文件 (*.*)")))
         try:
             native = window.native
             if native.InvokeRequired:
@@ -1748,13 +1842,13 @@ class Api:
         """把当前数据库另存为用户指定位置的 .db 文件。"""
         result = self._choose_save_path('db', '', prefix='RemindMe备份')
         if not result:
-            return {"ok": False, "msg": "已取消"}
+            return {"ok": False, "msg": L("已取消")}
         path = result if isinstance(result, str) else result[0]
         if not str(path).lower().endswith('.db'):
             path = str(path) + '.db'
         try:
             shutil.copy2(DB_PATH, path)
-            return {"ok": True, "msg": f"已备份到 {path}"}
+            return {"ok": True, "msg": L("已备份到 ") + str(path)}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
@@ -1820,12 +1914,12 @@ class Api:
         s = load_settings()
         d = self._normalize_dir(s.get("backup_dir", ""))
         if not d or not os.path.isdir(d):
-            return {"ok": False, "msg": "备份目录还不存在，先开启自动备份或选择目录"}
+            return {"ok": False, "msg": L("备份目录还不存在，先开启自动备份或选择目录")}
         try:
             os.startfile(d)
             return {"ok": True, "msg": ""}
         except Exception as e:
-            return {"ok": False, "msg": "打开目录失败：%s" % e}
+            return {"ok": False, "msg": L("打开目录失败：") + str(e)}
 
     def set_auto_backup(self, enabled):
         s = load_settings(); s["auto_backup"] = bool(enabled); save_settings(s)
@@ -1965,7 +2059,7 @@ class Api:
         注意：不能命名为 restore，否则会覆盖上面的归档恢复 restore(tid)。"""
         result = self._choose_open_path()
         if not result:
-            return {"ok": False, "msg": "已取消"}
+            return {"ok": False, "msg": L("已取消")}
         path = result if isinstance(result, str) else result[0]
         try:
             # 校验是有效 sqlite 且含 todos 表
@@ -1973,7 +2067,7 @@ class Api:
             cols = {r[1] for r in check.execute("PRAGMA table_info(todos)")}
             check.close()
             if 'title' not in cols:
-                return {"ok": False, "msg": "所选文件不是有效的 RemindMe 数据库"}
+                return {"ok": False, "msg": L("所选文件不是有效的 RemindMe 数据库")}
             # 先备份当前库
             bak = DB_PATH + '.bak'
             try:
@@ -1986,24 +2080,25 @@ class Api:
             # 后台线程（提醒循环、备份循环）拿的是 app.db，这里一起换掉，
             # 免得恢复后新提醒还按旧连接去读
             self._app.db = self._db
-            return {"ok": True, "msg": "备份已恢复，界面将重新加载"}
+            return {"ok": True, "msg": L("备份已恢复，界面将重新加载")}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
-    def _choose_save_path(self, ext, label="全部", prefix="RemindMe归档"):
+    def _choose_save_path(self, ext, label=None, prefix="RemindMe归档"):
         """文件对话框必须在 UI 线程打开；JS API 默认在桥接线程执行。"""
         window = webview.windows[0]
+        label = label or L("全部")
         safe = "".join(ch for ch in label if ch not in '\\/:*?"<>|')
         all_types = {
-            'xlsx': 'Excel 文件 (*.xlsx)',
-            'csv': 'CSV 文件 (*.csv)',
-            'txt': 'TXT 文件 (*.txt)',
-            'md': 'Markdown 文件 (*.md)',
-            'json': 'JSON 文件 (*.json)',
-            'pdf': 'PDF 文件 (*.pdf)',
+            'xlsx': L('Excel 文件 (*.xlsx)'),
+            'csv': L('CSV 文件 (*.csv)'),
+            'txt': L('TXT 文件 (*.txt)'),
+            'md': L('Markdown 文件 (*.md)'),
+            'json': L('JSON 文件 (*.json)'),
+            'pdf': L('PDF 文件 (*.pdf)'),
         }
         if ext == 'db':
-            types = ('数据库文件 (*.db)',)
+            types = (L("数据库文件 (*.db)"),)
         else:
             # 当前格式放首位，避免保存对话框自动追加别的扩展名
             types = (all_types.get(ext, all_types['xlsx']),) + tuple(
@@ -2030,24 +2125,24 @@ class Api:
         fmt = fmt if fmt in writers else "xlsx"
         result = self._choose_save_path(fmt, label)
         if not result:
-            return {"ok": False, "msg": "已取消"}
+            return {"ok": False, "msg": L("已取消")}
         path = result if isinstance(result, str) else result[0]
         try:
             writers[fmt](items, path)
-            return {"ok": True, "msg": f"已导出 {label} 的 {len(items)} 条记录（{fmt.upper()}）"}
+            return {"ok": True, "msg": export_done_msg(label, len(items), fmt)}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
     def export(self, fmt, flt):
         items = self._db.archived(flt)
         if not items:
-            return {"ok": False, "msg": "当前筛选范围内没有归档记录"}
+            return {"ok": False, "msg": L("当前筛选范围内没有归档记录")}
         return self._write_export(fmt, items, filter_label(flt))
 
     def export_ids(self, fmt, ids):
         items = self._db.by_ids(ids)
         if not items:
-            return {"ok": False, "msg": "没有选中的归档记录"}
+            return {"ok": False, "msg": L("没有选中的归档记录")}
         return self._write_export(fmt, items, f"勾选{len(items)}条")
 
 # ---------------- 托盘 + 提醒 ----------------
@@ -2135,7 +2230,7 @@ class App:
                             registered[hid] = action
                         status[action] = {
                             "combo": norm, "ok": ok,
-                            "error": "" if ok else "该组合已被其他程序占用，或系统不允许",
+                            "error": "" if ok else L("该组合已被其他程序占用，或系统不允许"),
                         }
                     with self._hotkey_lock:
                         self._hotkey_status = status
@@ -2174,14 +2269,14 @@ class App:
         tid = self._hotkey_thread_id
         if not tid:
             return {a: {"combo": DEFAULT_HOTKEYS[a], "ok": False,
-                        "error": "全局热键线程未运行"} for a in DEFAULT_HOTKEYS}
+                        "error": L("全局热键线程未运行")} for a in DEFAULT_HOTKEYS}
         self._hotkey_done.clear()
         try:
             ctypes.windll.user32.PostThreadMessageW(tid, 0x8000 + 1, 0, 0)
         except Exception as e:
             _log(f"触发热键重载失败: {e}")
             return {a: {"combo": DEFAULT_HOTKEYS[a], "ok": False,
-                        "error": "无法重新注册快捷键"} for a in DEFAULT_HOTKEYS}
+                        "error": L("无法重新注册快捷键")} for a in DEFAULT_HOTKEYS}
         self._hotkey_done.wait(timeout)
         with self._hotkey_lock:
             return dict(self._hotkey_status)
@@ -2440,7 +2535,7 @@ class App:
                         "nag_count": p.get("nag_count") or 0,
                     })
                 if items:
-                    self.notify("待办提醒", "有 %d 条提醒需要处理" % len(items))
+                    self.notify(L("待办提醒"), reminder_summary_msg(len(items)))
                     self.enqueue_reminder({"kind": "summary", "count": len(items), "items": items})
                 return
 
@@ -2454,7 +2549,7 @@ class App:
                     p["nag_count"] = (p.get("nag_count") or 0) + 1
                 else:
                     self.db.mark_triggered(p["rid"])
-                self.notify("待办提醒", p["title"])
+                self.notify(L("待办提醒"), p["title"])
                 self.enqueue_reminder(p)
 
     def enqueue_reminder(self, p):

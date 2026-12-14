@@ -80,6 +80,13 @@ window.setTheme = async (value) => {
   applyTheme(p);
   toast('主题', p === 'system' ? '已改为跟随系统' : p === 'dark' ? '已切换为深色' : '已切换为浅色', true);
 };
+// 语言以 settings.json 为准，切换后整页重载：所有静态标签和动态模板都会按新语言重新生成
+window.setLanguage = async (value) => {
+  const lang = value === 'en' ? 'en' : 'zh';
+  try { await pywebview.api.set_setting('language', lang); } catch (e) {}
+  window.I18N.setLang(lang);
+  window.I18N.reload();
+};
 // 跟随系统时，Windows 切换深浅色要实时跟过去
 darkMq.addEventListener('change', () => {
   if (themePref() === 'system') applyTheme('system');
@@ -392,7 +399,7 @@ async function renderArchiveTree(seq) {
           onchange="atToggleYearAll(${year},this.checked)"
           aria-label="选择${year}年全部归档">
         <span class="at-caret ${yOpen?'open':''}">▸</span>
-        <b>${year} 年</b><span class="at-num">${yearItems.length} 条</span>
+        <b>${I18N.yearLabel(year)}</b><span class="at-num">${I18N.count(yearItems.length)}</span>
       </div>`;
     if (yOpen) {
       html += `<div class="at-year-body">`;
@@ -411,7 +418,7 @@ async function renderArchiveTree(seq) {
               ${allPicked?'checked':''} onclick="event.stopPropagation()" onchange="atToggleGroupAll('${g.id}',this.checked)">
             <span class="at-gname" onclick="atToggleGroup('${g.id}')">
               <span class="at-caret ${gOpen?'open':''}">▸</span>${esc(g.label)}
-              <span class="at-range">${esc(range)}</span><span class="at-num">${g.items.length} 条</span>
+              <span class="at-range">${esc(range)}</span><span class="at-num">${I18N.count(g.items.length)}</span>
             </span>
           </div>`;
         if (gOpen) {
@@ -444,7 +451,7 @@ function atBuildGroups(items, year, mode, gid) {
   return keys.map(k => ({
     key: k,
     id: gid(k),
-    label: mode === 'week' ? `第 ${k} 周` : `${k} 月`,
+    label: mode === 'week' ? I18N.week(k) : I18N.month(k),
     items: map[k]
   }));
 }
@@ -478,9 +485,9 @@ function atItemRow(t) {
       onclick="event.stopPropagation()" ondblclick="event.stopPropagation()"
       onchange="atToggleSelect(${t.id},this.checked)">
     <div class="at-item-main">
-      <div class="at-item-title">${esc(t.title)}</div>
+      <div class="at-item-title" data-i18n-skip>\uE000${esc(t.title)}</div>
       <div class="at-item-meta">完成于 ${esc(t.completed_at||'')}</div>
-      ${t.complete_notes ? `<div class="at-item-note">完成情况：${linkify(t.complete_notes)}</div>` : ''}
+      ${t.complete_notes ? `<div class="at-item-note">完成情况：<span data-i18n-skip>\uE000${linkify(t.complete_notes)}</span></div>` : ''}
     </div>
     <div class="card-actions" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()">
       <button class="icon-btn edit" title="编辑完成情况" onclick="openArchiveNote(${t.id})"><svg><use href="#ic-edit"/></svg></button>
@@ -615,8 +622,8 @@ function cardTodo(t) {
   const rep = REPEAT_LABEL[t.repeat_rule];
   return `<div class="card ${ds.cls}" data-id="${t.id}" draggable="true" ondblclick="showTodoDetail(${t.id})">
     <div class="card-body">
-      <div class="card-title">${esc(t.title)} ${t.in_progress ? `<span class="prog-badge">进行中</span>` : ''}${rep ? `<span class="repeat-badge">${rep}</span>` : ''}</div>
-      ${t.notes ? `<div class="card-notes">${linkify(t.notes)}</div>` : ''}
+      <div class="card-title"><span data-i18n-skip>\uE000${esc(t.title)}</span> ${t.in_progress ? `<span class="prog-badge">进行中</span>` : ''}${rep ? `<span class="repeat-badge">${rep}</span>` : ''}</div>
+      ${t.notes ? `<div class="card-notes" data-i18n-skip>\uE000${linkify(t.notes)}</div>` : ''}
       <div class="card-meta">
         <span class="due-tag ${ds.cls}">🕐 ${esc(when)}${ds.tag ? ` · ${ds.tag}` : ''}</span>
         ${t.remind_before ? `<span>提前 ${t.remind_before} 分钟</span>` : ''}
@@ -686,8 +693,8 @@ document.addEventListener('drop', async e => {
 function cardArchive(t) {
   return `<div class="card">
     <div class="card-body">
-      <div class="card-title">${esc(t.title)}</div>
-      ${t.notes ? `<div class="card-notes">${linkify(t.notes)}</div>` : ''}
+      <div class="card-title" data-i18n-skip>\uE000${esc(t.title)}</div>
+      ${t.notes ? `<div class="card-notes" data-i18n-skip>\uE000${linkify(t.notes)}</div>` : ''}
       <div class="card-meta"><span>✓ 完成于 ${esc(t.completed_at||'')}</span></div>
     </div>
     <div class="card-actions">
@@ -749,7 +756,7 @@ function closeCalendar() {
 function renderCalendar() {
   const period = $('calPeriod'), body = $('calBody'), today = ymd(new Date());
   if (state.calView === 'day') {
-    period.textContent = `${state.calYear}年 ${state.calMonth}月`;
+    period.textContent = I18N.yearMonth(state.calYear, state.calMonth);
     let html = '<div class="cal-grid">' +
       ['一','二','三','四','五','六','日'].map(d => `<div class="cal-week">${d}</div>`).join('');
     const first = new Date(state.calYear, state.calMonth - 1, 1);
@@ -765,7 +772,7 @@ function renderCalendar() {
     }
     body.innerHTML = html + '</div>';
   } else if (state.calView === 'month') {
-    period.textContent = `${state.calYear}年`;
+    period.textContent = I18N.yearOnly(state.calYear);
     let html = '<div class="cal-cells">';
     for (let m = 1; m <= 12; m++) {
       html += `<button type="button" class="cal-cell${m === state.calMonth ? ' sel' : ''}" onclick="calPickMonth(${m})">${m}月</button>`;
@@ -1047,7 +1054,7 @@ function openComplete(id, afterDone) {
   state.completeAfter = afterDone || null;
   $('fCompleteNotes').value = '';
   pywebview.api.get(id).then(t => {
-    $('completeTodoName').textContent = t ? t.title : '';
+    $('completeTodoName').textContent = t ? '\uE000' + t.title : '';
   });
   $('completeOverlay').classList.add('show');
   setTimeout(() => $('fCompleteNotes').focus(), 50);
@@ -1131,7 +1138,7 @@ window.restoreTodo = async (id) => {
 function openArchiveNote(id) {
   state.archiveNoteId = id;
   const t = (state.at.items || []).find(x => x.id === id);
-  $('archiveNoteTitle').textContent = t ? t.title : '';
+  $('archiveNoteTitle').textContent = t ? '\uE000' + t.title : '';
   $('fArchiveNote').value = t ? (t.complete_notes || '') : '';
   $('archiveNoteOverlay').classList.add('show');
   setTimeout(() => $('fArchiveNote').focus(), 50);
@@ -1285,12 +1292,12 @@ async function showTodoDetail(id) {
   const repText = detailRepeatText(t);
   $('detailTitle').textContent = '待办详情';
   $('detailBody').innerHTML = `
-    <div style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">${esc(t.title)}</div>
+    <div data-i18n-skip style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">\uE000${esc(t.title)}</div>
     <div><b>状态：</b>${stateHtml(t)}</div>
     <div><b>时间：</b>${esc(detailWhen(t))}</div>
     ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
     ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
-    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br>${linkify(t.notes)}</div>` : ''}`;
+    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br><span data-i18n-skip>\uE000${linkify(t.notes)}</span></div>` : ''}`;
   clearDetailSelection();
   $('detailOverlay').classList.add('show');
 }
@@ -1300,14 +1307,14 @@ async function showArchiveDetail(id) {
   const repText = detailRepeatText(t);
   $('detailTitle').textContent = '归档详情';
   $('detailBody').innerHTML = `
-    <div style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">${esc(t.title)}</div>
+    <div data-i18n-skip style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">\uE000${esc(t.title)}</div>
     <div><b>状态：</b>已完成归档</div>
     <div><b>完成于：</b>${esc(t.completed_at || '')}</div>
     <div><b>原时间：</b>${esc(detailWhen(t))}</div>
     ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
     ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
-    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br>${linkify(t.notes)}</div>` : ''}
-    ${t.complete_notes ? `<div style="margin-top:10px"><b>完成情况：</b><br>${linkify(t.complete_notes)}</div>` : ''}`;
+    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br><span data-i18n-skip>\uE000${linkify(t.notes)}</span></div>` : ''}
+    ${t.complete_notes ? `<div style="margin-top:10px"><b>完成情况：</b><br><span data-i18n-skip>\uE000${linkify(t.complete_notes)}</span></div>` : ''}`;
   clearDetailSelection();
   $('detailOverlay').classList.add('show');
 }
@@ -1407,11 +1414,11 @@ window.showReminder = (payload) => {
   const kindTip = payload.rkind === 'start' ? '开始时间到了' : (payload.rkind === 'due' ? '结束时间到了' : '待办提醒');
   const inProgress = !!payload.in_progress;
   $('remindBody').innerHTML = `
-    <div style="font-size:19px;font-weight:600;margin-bottom:8px">${esc(payload.title)}</div>
+    <div data-i18n-skip style="font-size:19px;font-weight:600;margin-bottom:8px">\uE000${esc(payload.title)}</div>
     <div style="font-size:12.5px;color:var(--text2)">${kindTip} · 时间：${esc(when)}</div>
     ${inProgress ? `<div style="font-size:12px;color:#1D9E75;margin-top:6px;font-weight:600">● 进行中</div>` : ''}
     ${payload.snooze_count ? `<div style="font-size:12px;color:var(--text3);margin-top:4px">已推迟 ${payload.snooze_count} 次</div>` : ''}
-    ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px">${linkify(payload.notes)}</div>` : ''}`;
+    ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px" data-i18n-skip>\uE000${linkify(payload.notes)}</div>` : ''}`;
   // 进行中的提醒：只能「已完成」，不再显示「进行中」
   $('remindProgress').style.display = inProgress ? 'none' : '';
   $('remindOverlay').classList.add('show');
@@ -1769,6 +1776,17 @@ async function renderSettings(keepScroll) {
     <div class="section">
       <h3>常规</h3>
       <div class="set-row">
+        <div class="info"><div class="t">语言 / Language</div><div class="d" data-i18n-skip>界面语言，切换后自动重新加载 / Interface language, reloads on change</div></div>
+        ${winSelectHtml('languageSel', {
+          value: window.I18N ? I18N.lang() : 'zh',
+          options: [
+            { value: 'zh', label: '中文' },
+            { value: 'en', label: 'English' }
+          ],
+          onChange: 'setLanguage'
+        })}
+      </div>
+      <div class="set-row">
         <div class="info"><div class="t">开机自动启动</div><div class="d">登录 Windows 后自动在托盘静默启动</div></div>
         <button type="button" class="toggle ${auto?'on':''}" role="switch" aria-checked="${auto?'true':'false'}" aria-label="开机自动启动" onclick="toggleAutostart(this)"></button>
       </div>
@@ -2042,6 +2060,8 @@ window.addEventListener('pywebviewready', async () => {
   // settings.json 才是偏好的准绳：先把主题对齐，再渲染第一屏
   try { applyTheme(await pywebview.api.get_setting('theme') || 'system'); } catch (e) {}
   try { applyNavCollapsed(await pywebview.api.get_setting('nav_collapsed')); } catch (e) {}
+  // 首屏用 localStorage 抢先定语言，这里和 settings.json 对齐；不一致就重载一次全量纠正
+  try { window.I18N.syncFromBackend(await pywebview.api.get_setting('language')); } catch (e) {}
   render();
   syncMaxFromWindow();
 });

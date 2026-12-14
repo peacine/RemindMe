@@ -1,0 +1,295 @@
+/* RemindMe 多语言层。
+ *
+ * 设计取舍：界面文案散落在 index.html 的静态标签、app.js 的模板字符串、tray.html
+ * 里，逐处改成 t('...') 要动几百行且容易漏。这里用「中文原文当键」的词典，
+ * 在 DOM 层统一翻译文本节点和 title/placeholder/aria-label 属性，并挂
+ * MutationObserver 覆盖后续动态渲染。用户自己输入的待办标题/备注用
+ * data-i18n-skip 排除，不会被误翻译。
+ *
+ * 语言的唯一准绳是 settings.json 的 language（zh/en）；localStorage 只用于首屏
+ * 抢先定语言，避免闪一帧中文。切换语言后整页 reload，保证所有状态重新按新语言渲染。
+ */
+(function (global) {
+  'use strict';
+
+  var EN = {
+    // 导航 / 通用
+    '待办': 'To-do', '归档': 'Archive', '设置': 'Settings', '关于': 'About',
+    '外观': 'Appearance', '常规': 'General', '快捷键': 'Hotkeys', '数据管理': 'Data',
+    '提醒': 'Reminders', '主题': 'Theme', '跟随系统': 'Follow system',
+    '浅色': 'Light', '深色': 'Dark',
+    '今天': 'Today', '本周': 'This week', '全部': 'All',
+    '全选': 'Select all', '全选所有': 'Select all', '取消选择': 'Clear selection',
+    '删除': 'Delete', '导出': 'Export', '导出选中': 'Export selected',
+    '编辑': 'Edit', '取消': 'Cancel', '保存': 'Save', '关闭': 'Close',
+    '还原': 'Restore', '最小化': 'Minimize', '最大化': 'Maximize',
+    '收起侧栏': 'Collapse sidebar', '展开侧栏': 'Expand sidebar',
+    '新建待办': 'New to-do', '显示主窗口': 'Show main window',
+    '显示 / 隐藏窗口': 'Show / hide window', '退出 RemindMe': 'Quit RemindMe',
+    '退出程序': 'Quit app', '隐藏到托盘': 'Hide to tray',
+    '搜索标题或备注…': 'Search title or notes…',
+    '托盘菜单': 'Tray menu', '待办提醒工具': 'To-do reminder',
+
+    // 状态 / 标签
+    '已逾期': 'Overdue', '今天到期': 'Due today', '进行中': 'In progress',
+    '未开始': 'Not started', '无到期时间': 'No due date',
+    '待办详情': 'To-do details', '归档详情': 'Archive details',
+    '编辑待办': 'Edit to-do', '确认删除': 'Confirm delete',
+    '标记完成': 'Mark done', '确认完成': 'Done', '恢复为待办': 'Restore as to-do',
+    '彻底删除': 'Delete permanently', '编辑完成情况': 'Edit completion note',
+
+    // 编辑弹窗
+    '标题': 'Title', '标题 *': 'Title *', '备注': 'Notes', '时间': 'Time',
+    '重复': 'Repeat', '提前提醒': 'Remind before',
+    '时间（开始 → 结束）': 'Time (start → end)',
+    '选择日期': 'Pick a date', '不重复': 'No repeat',
+    '每天': 'Daily', '每周': 'Weekly', '每月': 'Monthly', '准点': 'On time',
+    '周一': 'Mon', '周二': 'Tue', '周三': 'Wed', '周四': 'Thu',
+    '周五': 'Fri', '周六': 'Sat', '周日': 'Sun',
+    '完成情况': 'Completion note', '完成情况（可选）': 'Completion note (optional)',
+    '记录本次完成情况，便于日后回顾（可留空）': 'How did it go? Optional, for later review',
+    '记录完成情况，便于日后回顾（可留空）': 'How did it go? Optional, for later review',
+    '补充说明（可选）': 'Optional details',
+    '例如：产品需求评审': 'e.g. Review product requirements',
+    '标题不能为空': 'Title is required',
+    '开始日期格式应为 年-月-日': 'Start date must be YYYY-MM-DD',
+    '请选择结束日期': 'Please pick an end date',
+    '结束时间不能早于开始时间': 'End time cannot be earlier than start time',
+    '开始时间到了': 'Start time reached', '结束时间到了': 'Due time reached',
+    '时间：': 'Time:', '重复：': 'Repeat:', '状态：': 'Status:',
+    '备注：': 'Notes:', '完成情况：': 'Completion:',
+    '完成于': 'Completed', '完成于：': 'Completed:',
+    '分钟': 'min', '提前': 'Early',
+
+    // 提醒浮窗
+    '⏰ 待办提醒': '⏰ To-do reminder', '待办提醒': 'To-do reminder',
+    '已完成': 'Done', '关闭（1 小时后再提醒）': 'Close (remind again in 1 hour)',
+    '原时间：': 'Original time:', '提前 10 分钟': '10 min early',
+
+    // 空状态 / 归档
+    '还没有待办，先创建一个吧': 'No to-dos yet. Create your first one.',
+    '＋ 新建待办': '＋ New to-do',
+    '没有匹配的待办': 'No matching to-dos',
+    '还没有归档记录': 'No archived items',
+    '没有匹配的归档记录': 'No matching archived items',
+    '全部归档记录': 'All archived items',
+    '归档记录': ' archived items',
+    '本周归档记录': 'This week', '本月归档记录': 'This month',
+    '已选': 'Selected', '项': 'items', '条': '',
+    '周': 'Week', '月': 'Month', '日': 'Day',
+    '单击左侧复选框选择，双击查看详情': 'Click checkbox to select, double-click for details',
+    '确认批量删除': 'Confirm batch delete',
+    '请先勾选要导出的归档记录': 'Select archived items to export first',
+    '请先勾选要删除的归档记录': 'Select archived items to delete first',
+    '导出完成': 'Exported', '导出失败': 'Export failed',
+    '删除失败': 'Delete failed', '已删除': 'Deleted',
+    'Excel 文件 (.xlsx)': 'Excel file (.xlsx)',
+    '文本 (.txt)': 'Text (.txt)',
+    'CSV 文件 (.csv)': 'CSV file (.csv)',
+    'Markdown 文件 (.md)': 'Markdown file (.md)',
+    'JSON 文件 (.json)': 'JSON file (.json)',
+    'PDF 文件 (.pdf)': 'PDF file (.pdf)',
+
+    // 日历 / 时间选择
+    '上一个月': 'Previous month', '下一个月': 'Next month',
+    '切换 日/月/年 视图': 'Switch day/month/year view',
+    '回到今天': 'Today',
+
+    // 设置页
+    '开机自动启动': 'Start with Windows', '开机自启': 'Auto start',
+    '登录 Windows 后自动在托盘静默启动': 'Start silently in the tray after Windows sign-in',
+    '关闭窗口时': 'When closing the window',
+    '点击标题栏的 × 时执行的动作': 'Action when clicking × on the title bar',
+    '提醒停留': 'Reminder duration',
+    '提醒窗怎么消失；没处理的会在 1 小时后再提醒一次': 'How reminders disappear; unhandled ones repeat after 1 hour',
+    '10 秒后自动消失': 'Auto-dismiss after 10 seconds',
+    '一直显示，手动关闭': 'Stay until dismissed manually',
+    '提醒声音': 'Reminder sound', '提醒弹出时播放提示音': 'Play a sound when a reminder pops up',
+    '试听': 'Preview',
+    '免打扰时段': 'Do Not Disturb',
+    '时段内到点的待办不弹窗，时段结束后一起提醒，可跨零点': 'No pop-ups during this period; reminders are grouped and delivered afterwards. Can cross midnight.',
+    '从': 'From', '到': 'To', '改完自动保存': 'Saved automatically',
+    '自动备份': 'Auto backup', '每小时自动备份一次': 'Backs up once per hour',
+    '还没有备份记录': 'No backups yet', '上次备份 ': 'Last backup ',
+    '下次约 ': 'Next around ', '已有 ': '', '份': ' copies',
+    '最早 ': 'earliest ', '超过保留时长的备份，会在每天检查时清理': 'Old backups beyond the retention period are cleaned up daily',
+    '备份目录': 'Backup folder', '自动备份文件保存的位置': 'Where automatic backups are stored',
+    '更改': 'Change', '备份保留': 'Keep backups', '7 天': '7 days',
+    '15 天': '15 days', '1 个月': '1 month', '3 个月': '3 months', '6 个月': '6 months',
+    '天': ' days', '个月': ' months',
+    '备份数据': 'Back up data', '把全部待办和归档导出成一个 .db 文件': 'Export all to-dos and archives into one .db file',
+    '立即备份': 'Back up now', '恢复数据': 'Restore data',
+    '从 .db 备份恢复，覆盖当前全部数据；覆盖前会先备份现在这份': 'Restore from a .db backup, replacing all current data; current data is backed up first',
+    '覆盖恢复': 'Overwrite & restore',
+    '按 Esc 取消 · 改完立即生效': 'Esc to cancel · applies immediately',
+    '恢复默认': 'Reset to default',
+    '点右侧按钮，再按下想要的组合键；须包含 Ctrl / Shift / Alt / Win': 'Click the button, then press a combination including Ctrl / Shift / Alt / Win',
+    '全局生效，主窗口在托盘里也能用': 'Works globally, even when the main window is in the tray',
+    '数据只存在本机，不联网上传': 'Stored locally only — never uploaded',
+    '数据文件：': 'Data file: ',
+    '点击修改': 'Click to change',
+    '未生效：': 'Inactive: ', '可能被其他程序占用': 'May be used by another app',
+    '请按下组合键…': 'Press a key combination…',
+    '正在录制：直接按下组合键即可保存，Esc 取消': 'Recording: press a combination to save, Esc to cancel',
+    '已取消录制': 'Recording cancelled',
+    '这个按键不支持，换成字母 / 数字 / F1~F24 等': 'Key not supported; use a letter, digit, or F1–F24',
+    '必须至少带一个 Ctrl / Shift / Alt / Win 修饰键': 'Include at least one Ctrl / Shift / Alt / Win modifier',
+    '保存中…': 'Saving…', '保存失败：': 'Save failed: ',
+    '请换一个组合再试': 'Try a different combination',
+    '快捷键没改成': 'Hotkey not changed', '快捷键已更新': 'Hotkey updated',
+    '已恢复默认快捷键': 'Hotkeys reset to default', '部分快捷键未能注册': 'Some hotkeys could not be registered',
+    '小键盘': 'Num', '小键盘 *': 'Num *', '小键盘 +': 'Num +',
+    '小键盘 -': 'Num -', '小键盘 .': 'Num .', '小键盘 /': 'Num /',
+    '打不开备份目录': 'Cannot open backup folder',
+    '最多保留 ': 'Keep at most ', '内的备份': ' of backups',
+
+    // 提示
+    '已改为跟随系统': 'Now following system theme',
+    '已切换为深色': 'Switched to dark', '已切换为浅色': 'Switched to light',
+    '已开启': 'Enabled', '已关闭': 'Disabled',
+    '已推迟': 'Snoozed', '已完成归档': 'Archived',
+    '会覆盖当前全部待办和归档，覆盖前先备份现在这份': 'This replaces all current to-dos and archives; current data is backed up first.',
+    '确定恢复吗？': 'Restore now?',
+    '确定要删除「': 'Delete "', '」吗？此操作不可撤销。': '"? This cannot be undone.',
+    '确定要把「': 'Restore "', '」恢复为待办吗？恢复后它会回到待办列表，并按原时间重新安排提醒。': '" as a to-do? It will return to the list with reminders rescheduled.',
+    '确定要彻底删除选中的 ': 'Permanently delete the selected ',
+    '条归档记录吗？此操作不可撤销。': ' archived items? This cannot be undone.',
+    '正在读取待办…': 'Loading to-dos…',
+    '重新加载': 'Reload', '切换语言后界面会重新加载': 'The interface reloads after switching language'
+  };
+
+  // 长键优先，避免「今天」被「天」先替换掉
+  var KEYS = Object.keys(EN).sort(function (a, b) { return b.length - a.length; });
+  var lang = 'zh';
+  var applying = false;
+  var ATTRS = ['title', 'placeholder', 'aria-label'];
+
+  // 当前正在翻译的节点。DOM 观察者对动态节点的跳过判断有时不可靠，
+  // 这里在翻译函数入口再按节点硬拦一次，确保用户输入的标题/备注原样保留。
+  var currentNode = null;
+
+  function isUserData(node) {
+    if (!node) return false;
+    var el = node.nodeType === 3 ? node.parentElement : node;
+    return !!(el && el.closest && el.closest('[data-i18n-skip]'));
+  }
+
+  // 用户数据的文本前面会带一个私有区哨兵字符，翻译函数见到就原样返回。
+  // data-i18n-skip 是语义标记，哨兵是兜底：动态 innerHTML 场景下更可靠。
+  var USER_SENTINEL = '\uE000';
+
+  function t(s) {
+    if (lang !== 'en' || !s) return s;
+    if (isUserData(currentNode)) return s;
+    if (String(s).indexOf(USER_SENTINEL) >= 0) return s;
+    var out = String(s);
+    for (var i = 0; i < KEYS.length; i++) {
+      var k = KEYS[i];
+      if (out.indexOf(k) >= 0) out = out.split(k).join(EN[k]);
+    }
+    return out;
+  }
+
+  function translateAttrs(el) {
+    if (isUserData(el)) return;
+    currentNode = el;
+    try {
+      for (var i = 0; i < ATTRS.length; i++) {
+        var a = ATTRS[i];
+        if (!el.hasAttribute(a)) continue;
+        var v = el.getAttribute(a);
+        var nv = t(v);
+        if (nv !== v) el.setAttribute(a, nv);
+      }
+    } finally {
+      currentNode = null;
+    }
+  }
+
+  // 显式递归：遇到 data-i18n-skip 直接整棵子树不进，比 TreeWalker 的过滤更可靠
+  function walkNode(node) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      var tag = node.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE') return;
+      if (node.hasAttribute('data-i18n-skip')) return;
+      translateAttrs(node);
+      for (var c = node.firstChild; c; c = c.nextSibling) walkNode(c);
+    } else if (node.nodeType === 3) {
+      // 递归入口本身可能就是文本节点，这里再按父元素判一次用户数据
+      if (node.parentElement && node.parentElement.closest('[data-i18n-skip]')) return;
+      var v = node.nodeValue;
+      if (!v || !/\S/.test(v)) return;
+      currentNode = node;
+      var nv = t(v);
+      currentNode = null;
+      if (nv !== v) node.nodeValue = nv;
+    }
+  }
+
+  function translateTree(root) {
+    if (lang !== 'en' || !root) return;
+    applying = true;
+    try { walkNode(root); } finally { applying = false; }
+  }
+
+  function observe() {
+    if (!global.MutationObserver) return;
+    var mo = new MutationObserver(function (records) {
+      if (applying || lang !== 'en') return;
+      for (var i = 0; i < records.length; i++) {
+        var r = records[i];
+        if (r.type === 'attributes') {
+          var el = r.target;
+          if (el && el.nodeType === 1 && !el.hasAttribute('data-i18n-skip')) translateAttrs(el);
+        } else if (r.type === 'childList' || r.type === 'characterData') {
+          var node = r.type === 'characterData' ? r.target : r.addedNodes[0];
+          if (!node) continue;
+          var root = node.nodeType === 1 ? node : node.parentElement;
+          if (root && !root.closest('[data-i18n-skip]')) translateTree(root);
+        }
+      }
+    });
+    mo.observe(document.body, {
+      childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ATTRS
+    });
+  }
+
+  function setLang(v) {
+    lang = (v === 'en') ? 'en' : 'zh';
+    document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+    global.localStorage.setItem('remindme_lang', lang);
+    return lang;
+  }
+
+  // 后端返回的语言与首屏 localStorage 不一致时，重载一次即可全量纠正
+  function syncFromBackend(v) {
+    var want = (v === 'en') ? 'en' : 'zh';
+    if (global.localStorage.getItem('remindme_lang') === want) return;
+    global.localStorage.setItem('remindme_lang', want);
+    global.location.reload();
+  }
+
+  global.I18N = {
+    t: t,
+    lang: function () { return lang; },
+    setLang: setLang,
+    syncFromBackend: syncFromBackend,
+    apply: function () { translateTree(document.body); },
+    reload: function () { global.location.reload(); },
+    // 动态拼接的计数/日期，避免把「年/月/周/条」当普通词替换
+    count: function (n) { return lang === 'en' ? n + (n === 1 ? ' item' : ' items') : n + ' 条'; },
+    selected: function (n) { return lang === 'en' ? 'Selected ' : '已选 '; },
+    week: function (n) { return lang === 'en' ? 'Week ' + n : '第 ' + n + ' 周'; },
+    month: function (n) { return lang === 'en' ? 'Month ' + n : n + ' 月'; },
+    yearLabel: function (n) { return lang === 'en' ? String(n) : n + ' 年'; },
+    yearMonth: function (y, m) { return lang === 'en' ? y + ' / ' + m : y + '年 ' + m + '月'; },
+    yearOnly: function (y) { return lang === 'en' ? String(y) : y + '年'; }
+  };
+
+  setLang(global.localStorage.getItem('remindme_lang') || 'zh');
+  function boot() { translateTree(document.body); observe(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})(window);
