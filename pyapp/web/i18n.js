@@ -143,6 +143,27 @@
     '打不开备份目录': 'Cannot open backup folder',
     '最多保留 ': 'Keep at most ', '内的备份': ' of backups',
 
+    // 手动更新
+    '程序更新': 'App update', '检查 GitHub 上的新版本': 'Check GitHub for a newer version',
+    '更新只替换程序，待办数据保持不变': 'Only the app is replaced; your to-dos stay untouched',
+    '检查更新': 'Check for updates',
+    '检查中…': 'Checking…', '下载并安装': 'Download & install',
+    '回退版本': 'Roll back', '当前版本 ': 'Current version ',
+    '发现新版本 ': 'New version ', '（当前 v': ' (current v',
+    '正在检查最新版本': 'Checking for the latest version',
+    '已经是最新版本': 'Already up to date',
+    '检查更新失败': 'Update check failed',
+    '正在下载更新，完成后会自动重启…': 'Downloading update; the app will restart when ready…',
+    '下载中 ': 'Downloading ', '更新准备就绪，即将重启…': 'Update ready, restarting…',
+    '下载后会自动替换程序并重启；如果新版本无法启动会自动回退。继续吗？':
+      'The app will be replaced and restarted. If the new version fails to start, the previous one is restored automatically. Continue?',
+    '会恢复到上一个版本并重启，确定吗？': 'Restore the previous version and restart?',
+    '更新成功': 'Update installed', '更新失败': 'Update failed',
+    '下载失败': 'Download failed', '更新已开始': 'Update started',
+    '回退成功': 'Rollback complete', '回退失败': 'Rollback failed',
+    '已自动回退到旧版本': 'Restored the previous version',
+    '后台仍在处理中': 'Still running in the background',
+
     // 提示
     '已改为跟随系统': 'Now following system theme',
     '已切换为深色': 'Switched to dark', '已切换为浅色': 'Switched to light',

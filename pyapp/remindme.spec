@@ -17,6 +17,7 @@ block_cipher = None
 datas = [
     ('web/index.html', 'web'),
     ('web/app.js', 'web'),
+    ('web/i18n.js', 'web'),
     ('web/reminder.html', 'web'),
     ('web/tray.html', 'web'),
     ('icon.ico', '.'),

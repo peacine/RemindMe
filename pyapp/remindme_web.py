@@ -18,6 +18,11 @@ import calendar
 import shutil
 import traceback
 import webbrowser
+import hashlib
+import glob
+import subprocess
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, date
 from pathlib import Path
 
@@ -67,6 +72,16 @@ LOG_PATH = os.path.join(app_dir(), "runtime.log")
 NOSANDBOX_FLAG = os.path.join(app_dir(), "webview2_nosandbox.flag")
 # 存在这个文件就关掉 GPU 硬件加速（软件渲染），GPU 进程能省一百多 MB
 NOGPU_FLAG = os.path.join(app_dir(), "webview2_nogpu.flag")
+# 手动更新：只认 GitHub Releases 里同名 exe 资源，下载到数据目录后再交给
+# 独立的 PowerShell 更新器替换（运行中的 exe 不能直接覆盖）。
+UPDATE_REPO = "peacine/RemindMe"
+UPDATE_API = os.environ.get(
+    "REMINDME_UPDATE_API",
+    "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO)
+UPDATE_ASSET = "RemindMe.exe"
+UPDATE_DIR = os.path.join(app_dir(), "updates")
+UPDATE_STATUS = os.path.join(app_dir(), "update_status.json")
+UPDATE_UA = "RemindMe/%s (manual updater)" % APP_VERSION
 
 
 def patch_webview2_args():
@@ -307,6 +322,383 @@ def reminder_summary_msg(n):
     if current_lang() == "en":
         return "You have %d reminders to handle" % n
     return "有 %d 条提醒需要处理" % n
+
+
+def update_msg(kind):
+    """更新流程里由 API 返回给界面的一句话提示。"""
+    en = {
+        "dev_only": "Updates are available only in the installed .exe build",
+        "connect": "Could not reach the update server. Check your network and try again.",
+        "bad_release": "The release data is incomplete",
+        "no_asset": "No RemindMe.exe was found in the latest release",
+        "no_update": "Already up to date",
+        "download": "Could not download the update: ",
+        "incomplete": "The downloaded file is incomplete",
+        "corrupt": "The downloaded file is not a valid executable",
+        "checksum": "The downloaded file failed checksum verification",
+        "started": "Update is ready. The app will restart to finish installing.",
+        "no_backup": "No previous version is available to roll back to",
+        "rollback_started": "Rollback started. The app will restart shortly.",
+        "quitting": "Update started",
+        "success": "Update installed successfully",
+        "rolled_back": "Update failed. Restored the previous version.",
+        "rollback_ok": "Rolled back to the previous version",
+        "failed": "Update failed: ",
+        "rollback_failed": "Rollback failed: ",
+    }
+    if current_lang() == "en":
+        return en[kind]
+    zh = {
+        "dev_only": "只有打包后的 exe 才能自动更新",
+        "connect": "连不上更新服务器，请检查网络后重试",
+        "bad_release": "更新信息不完整",
+        "no_asset": "最新版本里没有找到 RemindMe.exe",
+        "no_update": "已经是最新版本",
+        "download": "下载更新失败：",
+        "incomplete": "下载的文件不完整",
+        "corrupt": "下载的文件不是有效的程序",
+        "checksum": "下载的文件校验失败",
+        "started": "更新已准备好，应用将重启并完成安装",
+        "no_backup": "没有可回退的旧版本",
+        "rollback_started": "回退已开始，应用即将重启",
+        "quitting": "更新已开始",
+        "success": "已更新到新版本",
+        "rolled_back": "更新失败，已自动回退到旧版本",
+        "rollback_ok": "已回退到旧版本",
+        "failed": "更新失败：",
+        "rollback_failed": "回退失败：",
+    }
+    return zh[kind]
+
+
+# ---------------- 手动更新 ----------------
+# 流程：检查 GitHub Releases → 下载 exe → 校验 → 启动独立 PowerShell 更新器。
+# 更新器等本程序退出后替换文件、重新启动；新进程活不下来就自动把备份换回去。
+_UPDATE_PROGRESS = {"percent": -1, "downloaded": 0, "total": 0}
+
+
+def _ver_tuple(text):
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def _ver_newer(a, b):
+    ta, tb = _ver_tuple(a), _ver_tuple(b)
+    return bool(ta and tb and ta > tb)
+
+
+def _update_exe_path():
+    """当前程序文件路径。开发环境默认不可用（可用 REMINDME_EXE_PATH 覆盖做测试）。"""
+    override = os.environ.get("REMINDME_EXE_PATH")
+    if override:
+        return os.path.abspath(override)
+    return os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else ""
+
+
+def _exe_backups(exe):
+    if not exe:
+        return []
+    pattern = os.path.join(os.path.dirname(exe), os.path.basename(exe) + ".bak_*")
+    return sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+
+
+def update_info():
+    exe = _update_exe_path()
+    backups = _exe_backups(exe)
+    return {"ok": bool(exe), "current": APP_VERSION, "exe": exe,
+            "has_backup": bool(backups), "backup": backups[0] if backups else ""}
+
+
+def _release_json():
+    req = urllib.request.Request(UPDATE_API, headers={
+        "User-Agent": UPDATE_UA, "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def check_update():
+    """查询最新 Release；返回结构固定，界面据此决定是否显示「下载并安装」。"""
+    info = update_info()
+    if not info["ok"]:
+        return {"ok": False, "error": update_msg("dev_only")}
+    try:
+        data = _release_json()
+    except Exception as e:
+        _log("检查更新失败：%s" % e)
+        return {"ok": False, "error": update_msg("connect")}
+    if not isinstance(data, dict) or not data.get("tag_name"):
+        return {"ok": False, "error": update_msg("bad_release")}
+    tag = str(data["tag_name"])
+    ver = _ver_tuple(tag)
+    if not ver:
+        return {"ok": False, "error": update_msg("bad_release")}
+    assets = data.get("assets") or []
+    asset = next((a for a in assets
+                  if str(a.get("name", "")).lower() == UPDATE_ASSET.lower()), None)
+    if asset is None:
+        asset = next((a for a in assets
+                      if str(a.get("name", "")).lower().startswith("remindme")
+                      and str(a.get("name", "")).lower().endswith(".exe")), None)
+    if asset is None or not asset.get("browser_download_url"):
+        return {"ok": False, "error": update_msg("no_asset")}
+    digest = str(asset.get("digest") or "")
+    sha = digest.split(":", 1)[1] if digest.lower().startswith("sha256:") else ""
+    latest = ".".join(str(v) for v in ver)
+    return {
+        "ok": True,
+        "current": APP_VERSION,
+        "latest": latest,
+        "available": _ver_newer(latest, APP_VERSION),
+        "tag": tag,
+        "url": asset["browser_download_url"],
+        # API 资源地址作为备用通道：部分网络会拦 github.com 的重定向下载，
+        # 但允许 api.github.com 的 application/octet-stream 响应
+        "asset_url": asset.get("url") or "",
+        "size": int(asset.get("size") or 0),
+        "sha256": sha,
+        "notes": str(data.get("body") or "").strip()[:600],
+        "has_backup": info["has_backup"],
+    }
+
+
+def _download_update(info):
+    """下载到数据目录，校验大小 / PE 头 / GitHub 提供的 sha256。"""
+    os.makedirs(UPDATE_DIR, exist_ok=True)
+    target = os.path.join(UPDATE_DIR, "RemindMe-%s.exe" % info["latest"])
+    part = target + ".part"
+    urls = [info["url"]]
+    for extra in (info.get("asset_url"),
+                  ("https://github.com/%s/releases/download/%s/%s" % (
+                      UPDATE_REPO, info["tag"], UPDATE_ASSET)) if info.get("tag") else ""):
+        if extra and extra not in urls:
+            urls.append(extra)
+    last = None
+    for url in urls:
+        _UPDATE_PROGRESS.update(percent=0, downloaded=0, total=info.get("size") or 0)
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UPDATE_UA, "Accept": "application/octet-stream"})
+            with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as f:
+                sha = hashlib.sha256()
+                total = int(resp.headers.get("Content-Length") or info.get("size") or 0)
+                _UPDATE_PROGRESS["total"] = total
+                done = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    sha.update(chunk)
+                    done += len(chunk)
+                    _UPDATE_PROGRESS.update(
+                        downloaded=done,
+                        percent=int(done * 100 / total) if total else -1)
+            if info.get("size") and os.path.getsize(part) != int(info["size"]):
+                raise ValueError("incomplete")
+            with open(part, "rb") as f:
+                if f.read(2) != b"MZ":
+                    raise ValueError("corrupt")
+            if info.get("sha256") and sha.hexdigest().lower() != info["sha256"].lower():
+                raise ValueError("checksum")
+            os.replace(part, target)
+            _UPDATE_PROGRESS["percent"] = 100
+            return target
+        except Exception as e:
+            last = e
+            _log("下载更新失败（%s）：%s" % (url, e))
+            try:
+                if os.path.exists(part):
+                    os.remove(part)
+            except Exception:
+                pass
+    raise last if last else ValueError("download")
+
+
+def _write_update_status(kind, state, message="", version="", backup=""):
+    data = {"kind": kind, "state": state, "message": message,
+            "version": version, "backup": backup,
+            "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}
+    try:
+        with open(UPDATE_STATUS, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception as e:
+        _log("写更新状态失败：%s" % e)
+
+
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _make_update_script(mode, exe, new_file, backup, version):
+    """生成全 ASCII 的 PowerShell 脚本（UTF-16LE + BOM，兼容中文路径和 PS 5.1）。"""
+    template = r"""
+$ErrorActionPreference = 'Stop'
+$exe = __EXE__
+$newFile = __NEW__
+$backup = __BACKUP__
+$statusFile = __STATUS__
+$mode = '__MODE__'
+$version = __VERSION__
+
+function Write-Status([string]$state, [string]$message) {
+  $obj = [ordered]@{
+    kind = $mode
+    state = $state
+    message = $message
+    version = $version
+    backup = $backup
+    at = (Get-Date).ToString('s')
+  }
+  $json = $obj | ConvertTo-Json -Compress
+  [System.IO.File]::WriteAllText($statusFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+function Get-Targets {
+  $all = @(Get-CimInstance Win32_Process -Filter "Name = 'RemindMe.exe'" -ErrorAction SilentlyContinue)
+  $full = [System.IO.Path]::GetFullPath($exe).TrimEnd('\')
+  return @($all | Where-Object {
+    (-not $_.ExecutablePath) -or
+    ([System.IO.Path]::GetFullPath($_.ExecutablePath).TrimEnd('\') -eq $full)
+  })
+}
+function Stop-Targets {
+  foreach ($p in (Get-Targets)) {
+    try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch {}
+  }
+}
+function Wait-Exit {
+  for ($i = 0; $i -lt 120; $i++) {
+    if (@(Get-Targets).Count -eq 0) { return $true }
+    Start-Sleep -Milliseconds 500
+  }
+  return $false
+}
+try {
+  Write-Status 'running' ''
+  if (-not (Wait-Exit)) { Stop-Targets; Start-Sleep -Seconds 2 }
+  if ($mode -eq 'install') {
+    if (-not (Test-Path -LiteralPath $newFile)) { throw 'Downloaded update file not found' }
+    if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe -Destination $backup -Force }
+    Copy-Item -LiteralPath $newFile -Destination $exe -Force
+    try { Unblock-File -LiteralPath $exe -ErrorAction Stop } catch {}
+  } else {
+    if (-not (Test-Path -LiteralPath $backup)) { throw 'Backup file not found' }
+    if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe -Destination ($exe + '.failed') -Force }
+    Copy-Item -LiteralPath $backup -Destination $exe -Force
+  }
+  Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
+  Start-Sleep -Seconds 12
+  if (@(Get-Targets).Count -eq 0) { throw 'Restarted app did not stay running' }
+  if ($mode -eq 'install') {
+    Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue
+  }
+  Write-Status 'success' ''
+} catch {
+  $msg = $_.Exception.Message
+  if ($mode -eq 'install') {
+    try {
+      Stop-Targets
+      Start-Sleep -Milliseconds 800
+      if (Test-Path -LiteralPath $backup) {
+        if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe -Destination ($exe + '.failed') -Force }
+        Copy-Item -LiteralPath $backup -Destination $exe -Force
+        Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
+        Write-Status 'failed' ('Rolled back. ' + $msg)
+      } else {
+        Write-Status 'failed' $msg
+      }
+    } catch {
+      Write-Status 'failed' ($msg + ' | rollback error: ' + $_.Exception.Message)
+    }
+  } else {
+    Write-Status 'failed' $msg
+  }
+}
+"""
+    script = (template.replace("__EXE__", _ps_quote(exe))
+                      .replace("__NEW__", _ps_quote(new_file))
+                      .replace("__BACKUP__", _ps_quote(backup))
+                      .replace("__STATUS__", _ps_quote(UPDATE_STATUS))
+                      .replace("__MODE__", mode)
+                      .replace("__VERSION__", _ps_quote(version)))
+    os.makedirs(UPDATE_DIR, exist_ok=True)
+    path = os.path.join(UPDATE_DIR, "updater_%s.ps1" % mode)
+    with open(path, "w", encoding="utf-16") as f:
+        f.write(script)
+    return path
+
+
+def _start_updater(script):
+    _log("启动更新器：%s" % script)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+         "Bypass", "-WindowStyle", "Hidden", "-File", script],
+        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
+        close_fds=True)
+
+
+def install_update():
+    """手动更新入口：检查 → 下载 → 启动替换程序，成功与否写回状态文件。"""
+    r = check_update()
+    if not r.get("ok"):
+        return r
+    if not r.get("available"):
+        return {"ok": False, "error": update_msg("no_update")}
+    exe = _update_exe_path()
+    try:
+        new_file = _download_update(r)
+    except Exception as e:
+        _log("下载更新异常：%s" % e)
+        key = str(e) if str(e) in ("incomplete", "corrupt", "checksum") else "download"
+        return {"ok": False, "error": update_msg(key)}
+    # 备份最多留 5 份，避免 exe 旁边无限堆积
+    for old in _exe_backups(exe)[5:]:
+        try:
+            os.remove(old)
+        except Exception:
+            pass
+    backup = "%s.bak_%s" % (exe, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    script = _make_update_script("install", exe, new_file, backup, r["latest"])
+    _write_update_status("install", "pending", "", r["latest"], backup)
+    try:
+        _start_updater(script)
+    except Exception as e:
+        _log("启动更新器失败：%s" % e)
+        return {"ok": False, "error": update_msg("download") + str(e)}
+    return {"ok": True, "started": True, "version": r["latest"],
+            "msg": update_msg("started")}
+
+
+def rollback_update():
+    """回退到最近一份 .bak_ 备份；同样交给更新器，完成后自动重启。"""
+    exe = _update_exe_path()
+    if not exe:
+        return {"ok": False, "error": update_msg("dev_only")}
+    backups = _exe_backups(exe)
+    if not backups:
+        return {"ok": False, "error": update_msg("no_backup")}
+    backup = backups[0]
+    script = _make_update_script("rollback", exe, "", backup, "")
+    _write_update_status("rollback", "pending", "", "", backup)
+    try:
+        _start_updater(script)
+    except Exception as e:
+        _log("启动回退器失败：%s" % e)
+        return {"ok": False, "error": update_msg("rollback_failed") + str(e)}
+    return {"ok": True, "started": True, "msg": update_msg("rollback_started")}
+
+
+def consume_update_status():
+    """新启动时读一次更新结果并清掉状态文件，避免下次又弹同一个提示。"""
+    try:
+        with open(UPDATE_STATUS, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        os.remove(UPDATE_STATUS)
+        return data if isinstance(data, dict) else {"state": ""}
+    except FileNotFoundError:
+        return {"state": ""}
+    except Exception as e:
+        _log("读取更新状态失败：%s" % e)
+        return {"state": ""}
 
 
 # ---------------- 免打扰时段 ----------------
@@ -1821,6 +2213,30 @@ class Api:
     def app_version(self):
         """界面「关于」显示的版本号：与 exe 文件属性同源（version.py）。"""
         return APP_VERSION
+
+    # ---- 手动更新 ----
+    def update_info(self):
+        return update_info()
+
+    def check_update(self):
+        return check_update()
+
+    def install_update(self):
+        return install_update()
+
+    def rollback_update(self):
+        return rollback_update()
+
+    def consume_update_status(self):
+        return consume_update_status()
+
+    def update_progress(self):
+        return dict(_UPDATE_PROGRESS)
+
+    def quit_for_update(self):
+        """更新器已就位后退出本进程；延时一点让前端拿到这次调用的返回值。"""
+        threading.Timer(1.0, self._app._tray_quit).start()
+        return True
 
     def _choose_open_path(self):
         """打开文件对话框选择备份文件（UI 线程）。"""

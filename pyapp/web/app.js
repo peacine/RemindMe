@@ -11,6 +11,8 @@ let state = {
   archiveNoteId: null,
   winSelects: {}, openWinSelect: null
 };
+// 「检查更新」拿到的候选版本，点「下载并安装」时直接复用，避免重复请求 GitHub
+let updatePending = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({
@@ -1722,7 +1724,8 @@ async function renderSettings(keepScroll) {
   closeWinSelect();
   // 这些读取互不依赖，并行发起，减少 JS ↔ Python 桥接的串行等待
   const [auto, path, closeActionRaw, remindStayRaw, backupInfo, hotkeys,
-         dndOnRaw, dndStartRaw, dndEndRaw, soundRaw, themeRaw, appVersionRaw] = await Promise.all([
+         dndOnRaw, dndStartRaw, dndEndRaw, soundRaw, themeRaw, appVersionRaw,
+         updateInfoRaw] = await Promise.all([
     pywebview.api.get_autostart(),
     pywebview.api.db_path(),
     pywebview.api.get_setting('close_action'),
@@ -1734,7 +1737,8 @@ async function renderSettings(keepScroll) {
     pywebview.api.get_setting('dnd_end'),
     pywebview.api.get_setting('remind_sound'),
     pywebview.api.get_setting('theme'),
-    pywebview.api.app_version()
+    pywebview.api.app_version(),
+    pywebview.api.update_info()
   ]);
   const closeAction = closeActionRaw || 'tray';
   const remindStay = remindStayRaw || 'sticky';
@@ -1744,6 +1748,7 @@ async function renderSettings(keepScroll) {
   // 版本号来自后端的 version.py（与 exe 文件属性同源），取不到就只显示名字
   const appVersion = String(appVersionRaw || '').trim();
   const aboutName = appVersion ? 'RemindMe v' + appVersion : 'RemindMe';
+  const hasBackup = !!(updateInfoRaw && updateInfoRaw.has_backup);
   const bkKeep = backupInfo.keep || 30;
   // 后端已经返回了备份时间/份数，之前只在界面上显示了开关和目录，这里补上
   const bkMeta = backupInfo.enabled ? [
@@ -1892,11 +1897,114 @@ async function renderSettings(keepScroll) {
       </div>
     </div>
     <div class="section">
+      <h3>程序更新</h3>
+      <div class="set-row">
+        <div class="info">
+          <div class="t">检查 GitHub 上的新版本</div>
+          <div class="d" id="updateDesc">当前版本 v${esc(appVersion)} · 更新只替换程序，待办数据保持不变</div>
+          <div id="updateStatus" class="data-status"></div>
+        </div>
+        <div class="row-actions">
+          <button class="btn" id="checkUpdateBtn" onclick="checkUpdate()">检查更新</button>
+          <button class="btn" id="installUpdateBtn" style="display:none" onclick="installUpdate()">下载并安装</button>
+          <button class="btn" id="rollbackBtn" style="display:${hasBackup?'':'none'}" onclick="rollbackUpdate()">回退版本</button>
+        </div>
+      </div>
+    </div>
+    <div class="section">
       <h3>关于</h3>
       <div class="path">${esc(aboutName)} · 数据只存在本机，不联网上传<br>数据文件：${esc(path)}</div>
     </div>
   </div>`;
   if (keepTop) scroller.scrollTop = keepTop;
+}
+
+// ---------- 手动更新 ----------
+// GitHub Releases 上找新版 → 用户确认 → 下载校验 → 独立更新器替换并重启；
+// 替换失败由更新器自动把 .bak_ 备份换回去，结果在下一次启动时提示。
+window.checkUpdate = async () => {
+  const btn = $('checkUpdateBtn');
+  const desc = $('updateDesc');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '检查中…';
+  if (desc) desc.textContent = '正在检查最新版本';
+  let r;
+  try { r = await pywebview.api.check_update(); }
+  catch (e) { r = { ok: false, error: String(e) }; }
+  btn.disabled = false;
+  btn.textContent = '检查更新';
+  updatePending = null;
+  const installBtn = $('installUpdateBtn');
+  if (!r.ok) {
+    if (desc) desc.textContent = r.error || '检查更新失败';
+    toast('检查更新失败', r.error || '', true);
+    return;
+  }
+  if (r.available) {
+    updatePending = r;
+    if (desc) desc.textContent = '发现新版本 v' + r.latest + '（当前 v' + r.current + '）';
+    if (installBtn) installBtn.style.display = '';
+  } else {
+    if (desc) desc.textContent = '已经是最新版本 v' + r.current;
+    if (installBtn) installBtn.style.display = 'none';
+  }
+};
+window.installUpdate = async () => {
+  if (!updatePending) await window.checkUpdate();
+  if (!updatePending || !updatePending.available) return;
+  askConfirm('下载并安装', '下载后会自动替换程序并重启；如果新版本无法启动会自动回退。继续吗？', async () => {
+    const desc = $('updateDesc');
+    const status = $('updateStatus');
+    if (status) { status.className = 'data-status'; status.textContent = ''; }
+    const timer = setInterval(async () => {
+      try {
+        const p = await pywebview.api.update_progress();
+        if (status && p && p.percent >= 0) status.textContent = '下载中 ' + p.percent + '%';
+      } catch (e) {}
+    }, 600);
+    let r;
+    try { r = await pywebview.api.install_update(); }
+    catch (e) { r = { ok: false, error: String(e) }; }
+    clearInterval(timer);
+    if (!r.ok) {
+      if (status) { status.className = 'data-status err'; status.textContent = r.error || ''; }
+      toast('下载失败', r.error || '', true);
+      return;
+    }
+    if (status) { status.className = 'data-status ok'; status.textContent = r.msg || ''; }
+    if (desc) desc.textContent = '更新准备就绪，即将重启…';
+    const check = $('checkUpdateBtn'), install = $('installUpdateBtn');
+    if (check) check.disabled = true;
+    if (install) install.disabled = true;
+    // 等界面把状态画出来再退出；更新器会在进程退出后接管文件替换
+    setTimeout(() => { pywebview.api.quit_for_update().catch(() => {}); }, 1200);
+  }, { okText: '下载并安装', danger: false });
+};
+window.rollbackUpdate = () => {
+  askConfirm('回退版本', '会恢复到上一个版本并重启，确定吗？', async () => {
+    let r;
+    try { r = await pywebview.api.rollback_update(); }
+    catch (e) { r = { ok: false, error: String(e) }; }
+    if (!r.ok) { toast('回退失败', r.error || '', true); return; }
+    const status = $('updateStatus');
+    if (status) { status.className = 'data-status ok'; status.textContent = r.msg || ''; }
+    setTimeout(() => { pywebview.api.quit_for_update().catch(() => {}); }, 1200);
+  }, { okText: '回退版本' });
+};
+async function consumeUpdateResult() {
+  let r;
+  try { r = await pywebview.api.consume_update_status(); }
+  catch (e) { return; }
+  if (!r || !r.state || r.state === 'running') return;
+  if (r.state === 'success') {
+    toast(r.kind === 'rollback' ? '回退成功' : '更新成功', '', true);
+  } else if (r.state === 'failed') {
+    toast(r.kind === 'rollback' ? '回退失败' : '更新失败',
+          r.kind === 'rollback' ? (r.message || '') : '已自动回退到旧版本', true);
+  } else if (r.state === 'pending') {
+    toast('更新已开始', '后台仍在处理中', true);
+  }
 }
 window.backupData = async () => {
   const r = await pywebview.api.backup();
@@ -2064,6 +2172,8 @@ window.addEventListener('pywebviewready', async () => {
   try { window.I18N.syncFromBackend(await pywebview.api.get_setting('language')); } catch (e) {}
   render();
   syncMaxFromWindow();
+  // 更新器是在上一个进程退出后干活的，结果只能在新进程启动后读一次
+  consumeUpdateResult();
 });
 render();
 moveScopeThumb(state.scope, false); // 首屏高亮块对准「今天」，无动画
