@@ -249,6 +249,10 @@ $('search').addEventListener('keydown', e => { if (e.key === 'Enter') e.preventD
 
 // ---------- 渲染 ----------
 async function render() {
+  // 桥接对象由 pywebview 在导航完成后注入。早期版本打包漏了 webview/js 时，
+  // 脚本会在注入前执行并直接抛错，导致页面停在静态骨架、标题栏按钮全部失效。
+  // 这里先挡住，等 pywebviewready 再渲染；正常启动不受影响。
+  if (!window.pywebview || !window.pywebview.api) return;
   const seq = ++renderSeq;
   // 归档工具栏是独立的、不随内容滚动的一行；切到别的页面要清掉，否则会留在顶部
   if (state.page !== 'archive') {

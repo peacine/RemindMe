@@ -2,7 +2,7 @@
 
 轻量级 Windows 待办提醒工具。免安装单文件 exe，双击即可运行，不需要 Python / .NET SDK / Visual Studio 环境。
 
-数据全部保存在本机，不联网、不上传。
+待办、设置和备份全部保存在本机，没有账号、遥测或后台上传；只有你在设置页主动点「检查更新」时，才会访问 GitHub Releases 查询版本并下载新版程序。
 
 ## 快速开始
 
@@ -56,6 +56,14 @@
 - 手动备份 / 恢复；恢复前会自动备份当前数据。目录不可写时同一小时不会反复重试。
 - 设置页显示上次备份、下次备份时间与已有份数。
 
+### 程序更新
+
+- 设置页「程序更新 → 检查更新」读取 GitHub Releases 的最新版本，与程序内版本比较；有新版才显示「下载并安装」。
+- 下载的 exe 会校验文件大小、PE 头和 GitHub 资源提供的 SHA-256；替换由独立更新器在本程序退出后进行，完成后自动重启，待办数据不受影响。
+- 新版本启动失败时，更新器会自动把旧版换回来并重启；也可以随时点「回退版本」手动恢复（exe 所在目录保留最近 5 份 `.bak_` 备份）。
+- 下载优先走 GitHub 直链，失败会自动改走 GitHub API 资源通道；网络不可达时只提示错误，不影响本地使用。
+- 版本号只在 `pyapp/version.py` 维护；GitHub Release 的标签必须与它一致（当前 `v0.1.0`），更新检查才认得出新版本。
+
 ### 界面
 
 - 仿 Fluent 风格，明暗主题自动跟随 Windows，圆角统一 10px。
@@ -80,6 +88,8 @@
 | | 备份目录 | 自动备份文件保存位置，可改 |
 | | 备份保留 | 7 / 15 / 30 / 90 / 180 天，每天检查一次并清理超期文件 |
 | | 备份数据 / 恢复数据 | 手动备份与恢复 |
+| 程序更新 | 检查更新 / 下载并安装 | 从 GitHub Releases 获取新版 exe，校验后替换；失败自动回退 |
+| | 回退版本 | 恢复到上一份 `.bak_` 备份并重启（有备份时显示） |
 | 快捷键 | 新建待办 / 显示·隐藏窗口 | 点按钮后按下组合键，立即生效 |
 
 **默认快捷键**
@@ -98,13 +108,17 @@ RemindMe/
 ├── dist/
 │   └── RemindMe.exe          # 交付物：单文件可执行程序
 ├── pyapp/
-│   ├── remindme_web.py       # 后端：SQLite / 提醒引擎 / 托盘 / 备份 / 导出 / JS API
-│   ├── remindme.spec         # PyInstaller 打包配置
+│   ├── remindme_web.py       # 后端：SQLite / 提醒引擎 / 托盘 / 备份 / 导出 / 更新 / JS API
+│   ├── version.py            # 版本号唯一来源（界面与 exe 属性共用）
+│   ├── remindme.spec         # PyInstaller 打包配置（含 pywebview 的 JS 注入资源）
 │   ├── icon.ico              # 应用与托盘图标
 │   └── web/
 │       ├── index.html        # 主界面结构与 Fluent 样式
 │       ├── app.js            # 主界面交互逻辑
-│       └── reminder.html     # 桌面右上角提醒窗
+│       ├── i18n.js           # 中英双语文案与 DOM 翻译层
+│       ├── reminder.html     # 桌面右上角提醒窗
+│       └── tray.html         # 托盘右键菜单
+├── tools/build_patched.py    # 兼容 Python 3.10rc2 的 PyInstaller 打包入口
 ├── docs/                     # 早期设计文档（需求、界面、数据库、打包）
 ├── TODO.md                   # 迭代中的问题与需求记录
 └── README.md
@@ -124,8 +138,11 @@ python remindme_web.py
 
 ```bash
 cd pyapp
-python -m PyInstaller remindme.spec --distpath ../dist --workpath ../build --noconfirm --clean
+python ../tools/build_patched.py remindme.spec --distpath ../dist --workpath ../build --noconfirm --clean
 ```
+
+`remindme.spec` 除业务页面外还会收集 `webview/js`（pywebview 注入 `window.pywebview` 所需），
+以及 `web/i18n.js`；这两处漏掉都会让打包版只剩静态骨架、按钮全部失效。
 
 正在运行的 RemindMe 会锁住 `dist\RemindMe.exe`，此时先打包到别处再替换：
 
@@ -153,11 +170,14 @@ copy /Y ..\dist_new\RemindMe.exe ..\dist\RemindMe.exe
 | 数据库 | `%LOCALAPPDATA%\RemindMe\remindme.db` |
 | 设置 | `%LOCALAPPDATA%\RemindMe\settings.json` |
 | 运行日志 | `%LOCALAPPDATA%\RemindMe\runtime.log` |
+| 更新缓存 | `%LOCALAPPDATA%\RemindMe\updates\`（下载的新版 exe 与更新脚本，安装成功后自动删除 exe） |
 
-不联网、不上传。只有点击备注 / 完成情况里的 http(s) 链接时，才会调用系统默认浏览器打开对应网页。
+待办和设置不会离开本机。唯一的联网行为是：你主动点「检查更新」时访问 GitHub Releases API 下载新版程序；
+不会携带待办内容或使用统计。点击备注 / 完成情况里的 http(s) 链接时，才会调用系统默认浏览器打开对应网页。
 
 ## 已知限制
 
 - 仅支持 Windows（依赖 WebView2 与 Win32 API 实现托盘、热键、窗口贴合）。
 - 重复规则支持每天 / 每周 / 每月，暂不支持「每年」「每 N 天」。
 - 同一时间只允许运行一个实例，重复双击会提示已在运行。
+- 自动更新以 GitHub Releases 为唯一来源；无法访问 GitHub 时只能手动下载 exe 替换，数据文件不受影响。

@@ -2,7 +2,7 @@
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 from PyInstaller.utils.win32.versioninfo import (
     VSVersionInfo, FixedFileInfo, StringFileInfo, StringTable, StringStruct,
     VarFileInfo, VarStruct,
@@ -22,6 +22,9 @@ datas = [
     ('web/tray.html', 'web'),
     ('icon.ico', '.'),
 ]
+# pywebview 的官方 hook 只收 webview/lib，不收 webview/js；缺了注入脚本
+# window.pywebview 就永远不会出现（页面只剩静态骨架、按钮全部失效）。
+datas += collect_data_files('webview', subdir='js')
 
 hiddenimports = []
 hiddenimports += collect_submodules('webview')
