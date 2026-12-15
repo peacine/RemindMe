@@ -81,6 +81,9 @@ UPDATE_API = os.environ.get(
 UPDATE_ASSET = "RemindMe.exe"
 UPDATE_DIR = os.path.join(app_dir(), "updates")
 UPDATE_STATUS = os.path.join(app_dir(), "update_status.json")
+# 上次成功检查的结果持久化到磁盘：GitHub 匿名 API 每小时仅 60 次/出口 IP，
+# 一旦限流，内存缓存又因重启丢失，用户就会反复看到「请求太频繁」。
+UPDATE_CACHE = os.path.join(app_dir(), "update_cache.json")
 UPDATE_UA = "RemindMe/%s (manual updater)" % APP_VERSION
 
 
@@ -329,6 +332,8 @@ def update_msg(kind):
     en = {
         "dev_only": "Updates are available only in the installed .exe build",
         "connect": "Could not reach the update server. Check your network and try again.",
+        "rate_limited": "Too many update checks. GitHub limits requests per hour; please try again in a few minutes.",
+        "not_found": "The update repository or release was not found",
         "bad_release": "The release data is incomplete",
         "no_asset": "No RemindMe.exe was found in the latest release",
         "no_update": "Already up to date",
@@ -351,6 +356,8 @@ def update_msg(kind):
     zh = {
         "dev_only": "只有打包后的 exe 才能自动更新",
         "connect": "连不上更新服务器，请检查网络后重试",
+        "rate_limited": "更新服务繁忙（请求太频繁），请稍后再试",
+        "not_found": "更新源不存在或已被移除",
         "bad_release": "更新信息不完整",
         "no_asset": "最新版本里没有找到 RemindMe.exe",
         "no_update": "已经是最新版本",
@@ -375,6 +382,10 @@ def update_msg(kind):
 # 流程：检查 GitHub Releases → 下载 exe → 校验 → 启动独立 PowerShell 更新器。
 # 更新器等本程序退出后替换文件、重新启动；新进程活不下来就自动把备份换回去。
 _UPDATE_PROGRESS = {"percent": -1, "downloaded": 0, "total": 0}
+# GitHub 匿名 API 每小时仅 60 次/出口 IP，短时间反复点「检查更新」很容易触发
+# 403 rate limit，再被界面笼统报成「网络失败」。缓存一小段时间，避免自伤额度。
+_UPDATE_CHECK_CACHE = {"ts": 0.0, "data": None}
+_UPDATE_CHECK_TTL = 180  # 秒：3 分钟内重复检查直接复用上次结果
 
 
 def _ver_tuple(text):
@@ -416,21 +427,85 @@ def _release_json():
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
+def _load_update_cache():
+    """读取上次成功的检查结果；结构异常一律当作无缓存。"""
+    try:
+        with open(UPDATE_CACHE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("result", {}).get("ok"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_update_cache(result):
+    """持久化成功结果，重启后仍可在限流时兜底。只保留必要字段。"""
+    try:
+        keep = {k: result.get(k) for k in (
+            "ok", "current", "latest", "available", "tag", "url", "asset_url",
+            "size", "sha256", "notes")}
+        with open(UPDATE_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"at": time.time(), "result": keep}, f, ensure_ascii=False)
+    except Exception as e:
+        _log("写更新缓存失败：%s" % e)
+
+
+def _cached_result(info):
+    """限流/断网时用磁盘缓存兜底，附 cached 标记让界面说明结果来源。"""
+    c = _load_update_cache()
+    if not c:
+        return None
+    r = dict(c["result"])
+    # 缓存是上次版本下查的，程序已升级就别再拿旧结果误导用户
+    if str(r.get("current", "")) != str(info["current"]):
+        return None
+    r.update(ok=True, cached=True, checked_at=c.get("at", 0),
+             has_backup=info["has_backup"], backup=info["backup"])
+    return r
+
+
 def check_update():
     """查询最新 Release；返回结构固定，界面据此决定是否显示「下载并安装」。"""
     info = update_info()
     if not info["ok"]:
         return {"ok": False, "error": update_msg("dev_only")}
+    # 短时间内重复检查直接复用结果，避免把 GitHub 匿名额度耗到触发 403 限流
+    now = time.time()
+    cached = _UPDATE_CHECK_CACHE["data"]
+    if cached and now - _UPDATE_CHECK_CACHE["ts"] < _UPDATE_CHECK_TTL:
+        return dict(cached, has_backup=info["has_backup"], backup=info["backup"])
     try:
         data = _release_json()
+    except urllib.error.HTTPError as e:
+        # 按 HTTP 状态码区分，别把「请求太频繁/仓库不存在」误报成「网络故障」
+        code = getattr(e, "code", 0)
+        _log("检查更新失败：HTTP %s" % code)
+        cached = _cached_result(info)
+        if cached:
+            return cached
+        if code in (403, 429):
+            return {"ok": False, "error": update_msg("rate_limited")}
+        if code == 404:
+            return {"ok": False, "error": update_msg("not_found")}
+        return {"ok": False, "error": update_msg("connect") + " (HTTP %s)" % code}
     except Exception as e:
         _log("检查更新失败：%s" % e)
+        cached = _cached_result(info)
+        if cached:
+            return cached
         return {"ok": False, "error": update_msg("connect")}
     if not isinstance(data, dict) or not data.get("tag_name"):
+        cached = _cached_result(info)
+        if cached:
+            return cached
         return {"ok": False, "error": update_msg("bad_release")}
     tag = str(data["tag_name"])
     ver = _ver_tuple(tag)
     if not ver:
+        cached = _cached_result(info)
+        if cached:
+            return cached
         return {"ok": False, "error": update_msg("bad_release")}
     assets = data.get("assets") or []
     asset = next((a for a in assets
@@ -440,11 +515,14 @@ def check_update():
                       if str(a.get("name", "")).lower().startswith("remindme")
                       and str(a.get("name", "")).lower().endswith(".exe")), None)
     if asset is None or not asset.get("browser_download_url"):
+        cached = _cached_result(info)
+        if cached:
+            return cached
         return {"ok": False, "error": update_msg("no_asset")}
     digest = str(asset.get("digest") or "")
     sha = digest.split(":", 1)[1] if digest.lower().startswith("sha256:") else ""
     latest = ".".join(str(v) for v in ver)
-    return {
+    result = {
         "ok": True,
         "current": APP_VERSION,
         "latest": latest,
@@ -459,6 +537,9 @@ def check_update():
         "notes": str(data.get("body") or "").strip()[:600],
         "has_backup": info["has_backup"],
     }
+    _UPDATE_CHECK_CACHE.update(ts=time.time(), data=result)
+    _save_update_cache(result)
+    return result
 
 
 def _download_update(info):
@@ -1959,7 +2040,7 @@ class Api:
         """八向缩放：按下角落或边缘热区后由后台线程轮询光标改窗口大小。
 
         frameless 窗口没有系统边框可拖，所以这条路径自己算新矩形。最小尺寸与
-        create_window 的 min_size 保持一致（都是屏幕工作区的一半），按窗口所在
+        create_window 的 min_size 保持一致（都是屏幕工作区的 2/3），按窗口所在
         显示器的工作区换算成物理像素后夹住，拖到最小也不会把界面挤坏。
         """
         hwnd = self._win_hwnd()
@@ -1990,11 +2071,11 @@ class Api:
                 dpi = u.GetDpiForWindow(h) or 96
             except Exception:
                 dpi = 96
-            # 最小尺寸 = 窗口所在那块屏工作区的一半（物理像素）；取不到工作区时
+            # 最小尺寸 = 窗口所在那块屏工作区的 2/3（物理像素）；取不到工作区时
             # 退回主屏算出的 MIN_WIN_W/H 按 DPI 换算
             wa = _monitor_work_area(hwnd)
             if wa:
-                min_w, min_h = wa[2] // 2, wa[3] // 2
+                min_w, min_h = wa[2] * 2 // 3, wa[3] * 2 // 3
             else:
                 min_w = max(int(MIN_WIN_W * dpi / 96), 320)
                 min_h = max(int(MIN_WIN_H * dpi / 96), 240)
@@ -2988,12 +3069,7 @@ class App:
             self._reminder_showing = True
             self._reminder_shown_at = time.time()
         payload = json.dumps(p, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
-        # 提示音：设置里可关；摘要窗也只响一声，不会连响
-        try:
-            if load_settings().get("remind_sound", True):
-                play_chime()
-        except Exception:
-            pass
+        # 提醒声音功能已移除：提醒弹出时不再播放提示音（play_chime 保留但不再调用）。
         # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到
         try:
             if self.remind_win:
@@ -3649,12 +3725,12 @@ def main():
     # 必须在创建任何窗口之前：给 WebView2 追加启动参数（--no-sandbox / --disable-gpu）
     patch_webview2_args()
 
-    # 首次打开窗口 = 屏幕工作区的 3/4；四角缩放的最小尺寸 = 工作区的一半。
+    # 首次打开窗口 = 屏幕工作区的 3/4；四角缩放的最小尺寸 = 工作区的 2/3。
     # 这里量到的还是 DPI 未感知的逻辑像素（pywebview 要到 start() 才 SetProcessDPIAware），
     # 而 create_window 的 width/height/min_size 也按逻辑像素处理，两者单位一致。
     _, _, wa_w, wa_h = work_area()
     win_w, win_h = max(wa_w * 3 // 4, 480), max(wa_h * 3 // 4, 360)
-    MIN_WIN_W, MIN_WIN_H = max(wa_w // 2, 360), max(wa_h // 2, 280)
+    MIN_WIN_W, MIN_WIN_H = max(wa_w * 2 // 3, 360), max(wa_h * 2 // 3, 280)
     _log(f"工作区 {wa_w}x{wa_h}，默认窗口 {win_w}x{win_h}，最小尺寸 {MIN_WIN_W}x{MIN_WIN_H}")
 
     app = App()
@@ -3706,6 +3782,7 @@ def main():
         "待办提醒", remind_html, js_api=api,
         width=rw, height=rh, x=sw - rw - 16, y=16,
         frameless=True, on_top=True, hidden=True, resizable=False,
+        easy_drag=False,  # 关掉整窗可拖：否则完成情况输入框/按钮按下也会拖动窗口
         background_color="#FFFFFF", text_select=False)
     def on_remind_closing():
         # 提醒窗点关闭只隐藏，不销毁（返回 False 取消关闭）。
@@ -3738,7 +3815,8 @@ def main():
     app.tray_win.events.closing += on_tray_menu_closing
 
     app.setup_tray()
-    app.setup_hotkeys()
+    # 全局快捷键功能已移除：不再注册 Ctrl+Alt+N / Ctrl+Alt+R，
+    # 避免占用系统组合键。setup_hotkeys 及热键相关接口保留但不启用。
     threading.Thread(target=app.reminder_loop, daemon=True).start()
     threading.Thread(target=app.auto_backup_loop, daemon=True).start()
     _log("进入 webview.start()")

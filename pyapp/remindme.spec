@@ -40,12 +40,27 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['tkinter', 'matplotlib', 'numpy', 'pandas'],
+    # 这些库应用完全不用，是 webview 依赖链(pkg_resources/setuptools)间接带进来的：
+    # lxml 的 etree/objectify 两个 pyd 就占 ~3MB，bs4/html5lib 也白白进 PYZ。
+    excludes=['tkinter', 'matplotlib', 'numpy', 'pandas',
+              'lxml', 'bs4', 'html5lib'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
     noarchive=False,
 )
+# Pillow 12 默认把 AVIF / WebP / FreeType / LCMS / Tk 等原生扩展全打进来，
+# 光 _avif 一个就 4MB（压缩后）。本应用只用 Image.new / ImageDraw / ICO 读取 /
+# LANCZOS 缩放，这些扩展一个都用不到。只保留核心 _imaging（和极小的 _imagingmath）。
+_drop_pil_exts = ('_avif', '_webp', '_imagingft', '_imagingcms',
+                  '_imagingtk', '_imagingmorph')
+a.binaries = [
+    b for b in a.binaries
+    if not (b[0].replace('/', '\\').lower().startswith('pil\\')
+            and any(b[0].lower().startswith('pil\\' + ext + '.')
+                    for ext in _drop_pil_exts))
+]
+
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 # exe 的文件属性（右键 → 属性 → 详细信息）：版本号跟 version.py 走

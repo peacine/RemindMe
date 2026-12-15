@@ -87,6 +87,10 @@ window.setLanguage = async (value) => {
   const lang = value === 'en' ? 'en' : 'zh';
   try { await pywebview.api.set_setting('language', lang); } catch (e) {}
   window.I18N.setLang(lang);
+  // 整页重载后 state.page 会退回默认「待办」；记下当前页，重载后恢复，
+  // 让用户在设置页切语言时仍停留在设置页。sessionStorage 只作用于这次重载，
+  // 下次正常启动仍从待办页开始。
+  try { sessionStorage.setItem('remindme_restore_page', state.page); } catch (e) {}
   window.I18N.reload();
 };
 // 跟随系统时，Windows 切换深浅色要实时跟过去
@@ -491,9 +495,9 @@ function atItemRow(t) {
       onclick="event.stopPropagation()" ondblclick="event.stopPropagation()"
       onchange="atToggleSelect(${t.id},this.checked)">
     <div class="at-item-main">
-      <div class="at-item-title" data-i18n-skip>\uE000${esc(t.title)}</div>
+      <div class="at-item-title" data-i18n-skip>\u200B${esc(t.title)}</div>
       <div class="at-item-meta">完成于 ${esc(t.completed_at||'')}</div>
-      ${t.complete_notes ? `<div class="at-item-note">完成情况：<span data-i18n-skip>\uE000${linkify(t.complete_notes)}</span></div>` : ''}
+      ${t.complete_notes ? `<div class="at-item-note">完成情况：<span data-i18n-skip>\u200B${linkify(t.complete_notes)}</span></div>` : ''}
     </div>
     <div class="card-actions" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()">
       <button class="icon-btn edit" title="编辑完成情况" onclick="openArchiveNote(${t.id})"><svg><use href="#ic-edit"/></svg></button>
@@ -628,8 +632,8 @@ function cardTodo(t) {
   const rep = REPEAT_LABEL[t.repeat_rule];
   return `<div class="card ${ds.cls}" data-id="${t.id}" draggable="true" ondblclick="showTodoDetail(${t.id})">
     <div class="card-body">
-      <div class="card-title"><span data-i18n-skip>\uE000${esc(t.title)}</span> ${t.in_progress ? `<span class="prog-badge">进行中</span>` : ''}${rep ? `<span class="repeat-badge">${rep}</span>` : ''}</div>
-      ${t.notes ? `<div class="card-notes" data-i18n-skip>\uE000${linkify(t.notes)}</div>` : ''}
+      <div class="card-title"><span data-i18n-skip>\u200B${esc(t.title)}</span> ${t.in_progress ? `<span class="prog-badge">进行中</span>` : ''}${rep ? `<span class="repeat-badge">${rep}</span>` : ''}</div>
+      ${t.notes ? `<div class="card-notes" data-i18n-skip>\u200B${linkify(t.notes)}</div>` : ''}
       <div class="card-meta">
         <span class="due-tag ${ds.cls}">🕐 ${esc(when)}${ds.tag ? ` · ${ds.tag}` : ''}</span>
         ${t.remind_before ? `<span>提前 ${t.remind_before} 分钟</span>` : ''}
@@ -699,8 +703,8 @@ document.addEventListener('drop', async e => {
 function cardArchive(t) {
   return `<div class="card">
     <div class="card-body">
-      <div class="card-title" data-i18n-skip>\uE000${esc(t.title)}</div>
-      ${t.notes ? `<div class="card-notes" data-i18n-skip>\uE000${linkify(t.notes)}</div>` : ''}
+      <div class="card-title" data-i18n-skip>\u200B${esc(t.title)}</div>
+      ${t.notes ? `<div class="card-notes" data-i18n-skip>\u200B${linkify(t.notes)}</div>` : ''}
       <div class="card-meta"><span>✓ 完成于 ${esc(t.completed_at||'')}</span></div>
     </div>
     <div class="card-actions">
@@ -1060,7 +1064,7 @@ function openComplete(id, afterDone) {
   state.completeAfter = afterDone || null;
   $('fCompleteNotes').value = '';
   pywebview.api.get(id).then(t => {
-    $('completeTodoName').textContent = t ? '\uE000' + t.title : '';
+    $('completeTodoName').textContent = t ? '\u200B' + t.title : '';
   });
   $('completeOverlay').classList.add('show');
   setTimeout(() => $('fCompleteNotes').focus(), 50);
@@ -1144,7 +1148,7 @@ window.restoreTodo = async (id) => {
 function openArchiveNote(id) {
   state.archiveNoteId = id;
   const t = (state.at.items || []).find(x => x.id === id);
-  $('archiveNoteTitle').textContent = t ? '\uE000' + t.title : '';
+  $('archiveNoteTitle').textContent = t ? '\u200B' + t.title : '';
   $('fArchiveNote').value = t ? (t.complete_notes || '') : '';
   $('archiveNoteOverlay').classList.add('show');
   setTimeout(() => $('fArchiveNote').focus(), 50);
@@ -1298,12 +1302,12 @@ async function showTodoDetail(id) {
   const repText = detailRepeatText(t);
   $('detailTitle').textContent = '待办详情';
   $('detailBody').innerHTML = `
-    <div data-i18n-skip style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">\uE000${esc(t.title)}</div>
+    <div data-i18n-skip style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">\u200B${esc(t.title)}</div>
     <div><b>状态：</b>${stateHtml(t)}</div>
     <div><b>时间：</b>${esc(detailWhen(t))}</div>
     ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
     ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
-    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br><span data-i18n-skip>\uE000${linkify(t.notes)}</span></div>` : ''}`;
+    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br><span data-i18n-skip>\u200B${linkify(t.notes)}</span></div>` : ''}`;
   clearDetailSelection();
   $('detailOverlay').classList.add('show');
 }
@@ -1313,14 +1317,14 @@ async function showArchiveDetail(id) {
   const repText = detailRepeatText(t);
   $('detailTitle').textContent = '归档详情';
   $('detailBody').innerHTML = `
-    <div data-i18n-skip style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">\uE000${esc(t.title)}</div>
+    <div data-i18n-skip style="font-size:17px;font-weight:600;color:var(--text);margin-bottom:12px">\u200B${esc(t.title)}</div>
     <div><b>状态：</b>已完成归档</div>
     <div><b>完成于：</b>${esc(t.completed_at || '')}</div>
     <div><b>原时间：</b>${esc(detailWhen(t))}</div>
     ${repText ? `<div><b>重复：</b>${esc(repText)}</div>` : ''}
     ${t.remind_before ? `<div><b>提醒：</b>提前 ${t.remind_before} 分钟</div>` : ''}
-    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br><span data-i18n-skip>\uE000${linkify(t.notes)}</span></div>` : ''}
-    ${t.complete_notes ? `<div style="margin-top:10px"><b>完成情况：</b><br><span data-i18n-skip>\uE000${linkify(t.complete_notes)}</span></div>` : ''}`;
+    ${t.notes ? `<div style="margin-top:10px"><b>备注：</b><br><span data-i18n-skip>\u200B${linkify(t.notes)}</span></div>` : ''}
+    ${t.complete_notes ? `<div style="margin-top:10px"><b>完成情况：</b><br><span data-i18n-skip>\u200B${linkify(t.complete_notes)}</span></div>` : ''}`;
   clearDetailSelection();
   $('detailOverlay').classList.add('show');
 }
@@ -1420,11 +1424,11 @@ window.showReminder = (payload) => {
   const kindTip = payload.rkind === 'start' ? '开始时间到了' : (payload.rkind === 'due' ? '结束时间到了' : '待办提醒');
   const inProgress = !!payload.in_progress;
   $('remindBody').innerHTML = `
-    <div data-i18n-skip style="font-size:19px;font-weight:600;margin-bottom:8px">\uE000${esc(payload.title)}</div>
+    <div data-i18n-skip style="font-size:19px;font-weight:600;margin-bottom:8px">\u200B${esc(payload.title)}</div>
     <div style="font-size:12.5px;color:var(--text2)">${kindTip} · 时间：${esc(when)}</div>
     ${inProgress ? `<div style="font-size:12px;color:#1D9E75;margin-top:6px;font-weight:600">● 进行中</div>` : ''}
     ${payload.snooze_count ? `<div style="font-size:12px;color:var(--text3);margin-top:4px">已推迟 ${payload.snooze_count} 次</div>` : ''}
-    ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px" data-i18n-skip>\uE000${linkify(payload.notes)}</div>` : ''}`;
+    ${payload.notes ? `<div style="font-size:12.5px;color:var(--text2);margin-top:8px" data-i18n-skip>\u200B${linkify(payload.notes)}</div>` : ''}`;
   // 进行中的提醒：只能「已完成」，不再显示「进行中」
   $('remindProgress').style.display = inProgress ? 'none' : '';
   $('remindOverlay').classList.add('show');
@@ -1598,121 +1602,6 @@ document.addEventListener('keydown', ev => {
 document.addEventListener('scroll', closeWinSelect, true);
 window.addEventListener('resize', closeWinSelect);
 
-// ---------- 全局快捷键 ----------
-// 保存的是规范化字符串（ctrl+alt+n），显示时转成 Ctrl + Alt + N；后端负责真正注册。
-const HK_KEY_LABEL = {
-  space: 'Space', enter: 'Enter', tab: 'Tab', esc: 'Esc', backspace: 'Backspace',
-  insert: 'Insert', delete: 'Delete', home: 'Home', end: 'End',
-  pageup: 'PageUp', pagedown: 'PageDown', left: '←', right: '→', up: '↑', down: '↓',
-  nummul: '小键盘 *', numadd: '小键盘 +', numsub: '小键盘 -', numdot: '小键盘 .', numdiv: '小键盘 /'
-};
-function hkLabel(combo) {
-  return String(combo || '').split('+').filter(Boolean).map(t => {
-    if (t === 'ctrl') return 'Ctrl';
-    if (t === 'shift') return 'Shift';
-    if (t === 'alt') return 'Alt';
-    if (t === 'win') return 'Win';
-    if (/^f([1-9]|1\d|2[0-4])$/.test(t)) return t.toUpperCase();
-    if (/^num\d$/.test(t)) return '小键盘 ' + t.slice(3);
-    if (HK_KEY_LABEL[t]) return HK_KEY_LABEL[t];
-    return t.length === 1 ? t.toUpperCase() : t;
-  }).join(' + ');
-}
-function hkBtnHtml(action, hk) {
-  const info = (hk && hk[action]) || {};
-  const ok = info.ok !== false;
-  const tip = ok ? '点击修改' : '未生效：' + (info.error || '可能被其他程序占用');
-  return `<button class="hk-btn${ok ? '' : ' bad'}" data-hk="${action}" title="${esc(tip)}"
-    onclick="recordHotkey('${action}', this)">${esc(hkLabel(info.combo))}</button>`;
-}
-// 键盘事件 code → 后端认识的主键名（用 code 而不是 key，避免输入法/键盘布局影响）
-function hkToken(ev) {
-  const code = ev.code || '';
-  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
-  if (/^Digit\d$/.test(code)) return code.slice(5);
-  if (/^F([1-9]|1\d|2[0-4])$/.test(code)) return code.toLowerCase();
-  if (/^Numpad\d$/.test(code)) return 'num' + code.slice(6);
-  const map = {
-    Space: 'space', Enter: 'enter', NumpadEnter: 'enter', Tab: 'tab',
-    Escape: 'esc', Backspace: 'backspace', Insert: 'insert', Delete: 'delete',
-    Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
-    ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down',
-    Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
-    Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
-    NumpadMultiply: 'nummul', NumpadAdd: 'numadd', NumpadSubtract: 'numsub',
-    NumpadDecimal: 'numdot', NumpadDivide: 'numdiv'
-  };
-  return map[code] || '';
-}
-let hkRec = null;   // 正在录制的项：{ action, btn, prev }
-function hkHint(text, warn) {
-  const el = $('hkHint');
-  if (!el) return;
-  el.textContent = text;
-  el.classList.toggle('warn', !!warn);
-}
-function endHotkeyRecord() {
-  if (!hkRec) return;
-  hkRec.btn.classList.remove('recording');
-  hkRec.btn.textContent = hkRec.prev;
-  hkRec = null;
-}
-window.recordHotkey = function (action, btn) {
-  const same = !!(hkRec && hkRec.action === action);
-  endHotkeyRecord();
-  if (same) { hkHint('已取消录制', false); return; }   // 再点一次同一个 = 取消
-  hkRec = { action: action, btn: btn, prev: btn.textContent };
-  btn.classList.add('recording');
-  btn.textContent = '请按下组合键…';
-  hkHint('正在录制：直接按下组合键即可保存，Esc 取消', false);
-};
-// 录制态下抢在其它键盘处理（Esc 关弹窗、搜索框输入等）之前接管
-document.addEventListener('keydown', function (ev) {
-  if (!hkRec) return;
-  ev.preventDefault();
-  ev.stopPropagation();
-  if (hkRec.saving) return;   // 正在写盘，别让连按把第二次组合也提交上去
-  const k = ev.key;
-  if (k === 'Control' || k === 'Shift' || k === 'Alt' || k === 'Meta') return;  // 只按了修饰键
-  if (k === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey) {
-    endHotkeyRecord(); hkHint('已取消录制', false); return;
-  }
-  const key = hkToken(ev);
-  if (!key) { hkHint('这个按键不支持，换成字母 / 数字 / F1~F24 等', true); return; }
-  const mods = [];
-  if (ev.ctrlKey) mods.push('ctrl');
-  if (ev.shiftKey) mods.push('shift');
-  if (ev.altKey) mods.push('alt');
-  if (ev.metaKey) mods.push('win');
-  if (!mods.length) { hkHint('必须至少带一个 Ctrl / Shift / Alt / Win 修饰键', true); return; }
-  saveHotkey(hkRec.action, mods.concat([key]).join('+'));
-}, true);
-
-async function saveHotkey(action, combo) {
-  if (hkRec) { hkRec.saving = true; hkRec.btn.textContent = '保存中…'; }
-  let r = null;
-  try { r = await pywebview.api.set_hotkey(action, combo); }
-  catch (e) { r = { ok: false, error: '保存失败：' + e }; }
-  endHotkeyRecord();
-  if (!r || !r.ok) {
-    const msg = (r && r.error) || '请换一个组合再试';
-    toast('快捷键没改成', msg, true);
-    hkHint(msg, true);
-    renderSettings(true);
-    return;
-  }
-  toast('快捷键已更新', hkLabel(r.combo), true);
-  renderSettings(true);
-}
-window.resetHotkeys = async function () {
-  let r = null;
-  try { r = await pywebview.api.reset_hotkeys(); }
-  catch (e) { r = { ok: false, error: String(e) }; }
-  if (r && r.ok) toast('已恢复默认快捷键', '', true);
-  else toast('部分快捷键未能注册', (r && r.error) || '', true);
-  renderSettings(true);
-};
-
 // ---------- 设置页 ----------
 // 备份保留时长的人类可读写法：整月按 30 天折算（90 天 = 3 个月），非整月就写天数
 function backupKeepLabel(days) {
@@ -1727,19 +1616,17 @@ async function renderSettings(keepScroll) {
   const keepTop = keepScroll ? scroller.scrollTop : 0;
   closeWinSelect();
   // 这些读取互不依赖，并行发起，减少 JS ↔ Python 桥接的串行等待
-  const [auto, path, closeActionRaw, remindStayRaw, backupInfo, hotkeys,
-         dndOnRaw, dndStartRaw, dndEndRaw, soundRaw, themeRaw, appVersionRaw,
+  const [auto, path, closeActionRaw, remindStayRaw, backupInfo,
+         dndOnRaw, dndStartRaw, dndEndRaw, themeRaw, appVersionRaw,
          updateInfoRaw] = await Promise.all([
     pywebview.api.get_autostart(),
     pywebview.api.db_path(),
     pywebview.api.get_setting('close_action'),
     pywebview.api.get_setting('remind_stay'),
     pywebview.api.get_backup_info(),
-    pywebview.api.get_hotkeys(),
     pywebview.api.get_setting('dnd_enabled'),
     pywebview.api.get_setting('dnd_start'),
     pywebview.api.get_setting('dnd_end'),
-    pywebview.api.get_setting('remind_sound'),
     pywebview.api.get_setting('theme'),
     pywebview.api.app_version(),
     pywebview.api.update_info()
@@ -1747,7 +1634,6 @@ async function renderSettings(keepScroll) {
   const closeAction = closeActionRaw || 'tray';
   const remindStay = remindStayRaw || 'sticky';
   const dndOn = !!dndOnRaw, dndStart = dndStartRaw || '22:00', dndEnd = dndEndRaw || '08:00';
-  const soundOn = soundRaw !== false;
   const themeValue = themeRaw || 'system';
   // 版本号来自后端的 version.py（与 exe 文件属性同源），取不到就只显示名字
   const appVersion = String(appVersionRaw || '').trim();
@@ -1785,7 +1671,11 @@ async function renderSettings(keepScroll) {
     <div class="section">
       <h3>常规</h3>
       <div class="set-row">
-        <div class="info"><div class="t">语言 / Language</div><div class="d" data-i18n-skip>界面语言，切换后自动重新加载 / Interface language, reloads on change</div></div>
+        <div class="info"><div class="t">开机自动启动</div><div class="d">登录 Windows 后自动在托盘静默启动</div></div>
+        <button type="button" class="toggle ${auto?'on':''}" role="switch" aria-checked="${auto?'true':'false'}" aria-label="开机自动启动" onclick="toggleAutostart(this)"></button>
+      </div>
+      <div class="set-row">
+        <div class="info"><div class="t">语言</div><div class="d">界面语言，切换后自动重新加载</div></div>
         ${winSelectHtml('languageSel', {
           value: window.I18N ? I18N.lang() : 'zh',
           options: [
@@ -1794,10 +1684,6 @@ async function renderSettings(keepScroll) {
           ],
           onChange: 'setLanguage'
         })}
-      </div>
-      <div class="set-row">
-        <div class="info"><div class="t">开机自动启动</div><div class="d">登录 Windows 后自动在托盘静默启动</div></div>
-        <button type="button" class="toggle ${auto?'on':''}" role="switch" aria-checked="${auto?'true':'false'}" aria-label="开机自动启动" onclick="toggleAutostart(this)"></button>
       </div>
       <div class="set-row">
         <div class="info"><div class="t">关闭窗口时</div><div class="d">点击标题栏的 × 时执行的动作</div></div>
@@ -1824,13 +1710,6 @@ async function renderSettings(keepScroll) {
           onChange: 'setRemindStay'
         })}
       </div>
-      <div class="set-row">
-        <div class="info"><div class="t">提醒声音</div><div class="d">提醒弹出时播放提示音</div></div>
-        <div class="row-actions">
-          <button class="btn" onclick="playTestSound()">试听</button>
-          <button type="button" class="toggle ${soundOn?'on':''}" role="switch" aria-checked="${soundOn?'true':'false'}" aria-label="提醒声音" onclick="toggleRemindSound(this)"></button>
-        </div>
-      </div>
       <div class="set-row wrap">
         <div class="info"><div class="t">免打扰时段</div><div class="d">时段内到点的待办不弹窗，时段结束后一起提醒，可跨零点</div></div>
         <button type="button" class="toggle ${dndOn?'on':''}" role="switch" aria-checked="${dndOn?'true':'false'}" aria-label="免打扰时段" onclick="toggleDnd(this)"></button>
@@ -1855,13 +1734,13 @@ async function renderSettings(keepScroll) {
       <div class="set-row" id="backupDirRow" style="${backupInfo.enabled?'':'display:none'}">
         <div class="info"><div class="t">备份目录</div><div class="d">${bkDirDesc}</div></div>
         <div class="row-actions">
-          <button class="btn small" onclick="chooseBackupDir()">更改</button>
+          <button class="btn small data-act" onclick="chooseBackupDir()">更改</button>
         </div>
       </div>
       <div class="set-row" id="backupKeepRow" style="${backupInfo.enabled?'':'display:none'}">
         <div class="info"><div class="t">备份保留</div><div class="d">${bkKeepDesc}</div></div>
         ${winSelectHtml('backupKeep', {
-          cls: 'ws-compact',
+          cls: 'ws-compact data-act',
           value: String(bkKeep),
           fallbackLabel: v => v + ' 天',
           options: [
@@ -1876,29 +1755,14 @@ async function renderSettings(keepScroll) {
       </div>
       <div class="set-row">
         <div class="info"><div class="t">备份数据</div><div class="d">把全部待办和归档导出成一个 .db 文件</div></div>
-        <button class="btn" onclick="backupData()">立即备份</button>
+        <button class="btn data-act" onclick="backupData()">立即备份</button>
       </div>
       <div class="set-sep"></div>
       <div class="set-row">
         <div class="info"><div class="t">恢复数据</div><div class="d">从 .db 备份恢复，覆盖当前全部数据；覆盖前会先备份现在这份</div></div>
-        <button class="btn danger" onclick="restoreData()">覆盖恢复</button>
+        <button class="btn danger data-act" onclick="restoreData()">覆盖恢复</button>
       </div>
       <div id="dataStatus" class="data-status"></div>
-    </div>
-    <div class="section">
-      <h3>快捷键</h3>
-      <div class="set-row">
-        <div class="info"><div class="t">新建待办</div><div class="d">点右侧按钮，再按下想要的组合键；须包含 Ctrl / Shift / Alt / Win</div></div>
-        ${hkBtnHtml('new', hotkeys)}
-      </div>
-      <div class="set-row">
-        <div class="info"><div class="t">显示 / 隐藏窗口</div><div class="d">全局生效，主窗口在托盘里也能用</div></div>
-        ${hkBtnHtml('toggle', hotkeys)}
-      </div>
-      <div class="set-row" style="padding-bottom:0">
-        <div class="info"><div class="hk-hint" id="hkHint">按 Esc 取消 · 改完立即生效</div></div>
-        <button class="btn" onclick="resetHotkeys()">恢复默认</button>
-      </div>
     </div>
     <div class="section">
       <h3>程序更新</h3>
@@ -1945,12 +1809,15 @@ window.checkUpdate = async () => {
     toast('检查更新失败', r.error || '', true);
     return;
   }
+  const cachedTag = r.cached ? (window.I18N && I18N.lang() === 'en'
+    ? ' (last checked result; live check unavailable)'
+    : '（暂时无法在线检查，显示上次结果）') : '';
   if (r.available) {
     updatePending = r;
-    if (desc) desc.textContent = '发现新版本 v' + r.latest + '（当前 v' + r.current + '）';
+    if (desc) desc.textContent = '发现新版本 v' + r.latest + '（当前 v' + r.current + '）' + cachedTag;
     if (installBtn) installBtn.style.display = '';
   } else {
-    if (desc) desc.textContent = '已经是最新版本 v' + r.current;
+    if (desc) desc.textContent = '已经是最新版本 v' + r.current + cachedTag;
     if (installBtn) installBtn.style.display = 'none';
   }
 };
@@ -2040,19 +1907,6 @@ window.setCloseAction = async (value) => {
 };
 window.setRemindStay = async (value) => {
   await pywebview.api.set_setting('remind_stay', value);
-};
-// 提醒声音：默认开；关掉后只影响提醒，试听按钮不受影响
-window.toggleRemindSound = async (el) => {
-  const on = !el.classList.contains('on');
-  await pywebview.api.set_setting('remind_sound', on);
-  el.classList.toggle('on', on);
-  el.setAttribute('aria-checked', on ? 'true' : 'false');
-  if (on) window.playTestSound();
-};
-window.playTestSound = () => {
-  if (window.pywebview && pywebview.api && pywebview.api.play_test_sound) {
-    pywebview.api.play_test_sound().catch(() => {});
-  }
 };
 // 免打扰时段：开关切换时把当前两个时间一起存；时间选择器改完自动保存
 window.toggleDnd = async (el) => {
@@ -2179,5 +2033,17 @@ window.addEventListener('pywebviewready', async () => {
   // 更新器是在上一个进程退出后干活的，结果只能在新进程启动后读一次
   consumeUpdateResult();
 });
+// 语言切换触发的重载：恢复切换前所在页面。
+// 用 sessionStorage 的一次性标记，避免影响正常启动（正常启动无标记，仍是待办页）。
+// 复用 .nav-item 的 click 逻辑，保证高亮、标题、搜索栏、scopeBar 和 render() 全部同步。
+(function restorePageAfterLangReload() {
+  let p = '';
+  try { p = sessionStorage.getItem('remindme_restore_page') || ''; } catch (e) {}
+  try { sessionStorage.removeItem('remindme_restore_page'); } catch (e) {}
+  if (p && p !== state.page) {
+    const el = document.querySelector('.nav-item[data-page="' + p + '"]');
+    if (el) el.click();
+  }
+})();
 render();
 moveScopeThumb(state.scope, false); // 首屏高亮块对准「今天」，无动画

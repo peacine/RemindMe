@@ -17,10 +17,14 @@
   #bodyBox { overflow:hidden; }
   #bodyBox.scroll { overflow-y:auto; padding-right:2px; }
   @keyframes in { from{opacity:0; transform:translateX(24px) scale(.97)} to{opacity:1; transform:none} }
-  .hd { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+  /* 关掉了 pywebview 的整窗 easy-drag，只有顶部标题行可拖窗；
+     其余区域（尤其完成情况的输入框、按钮）都是 no-drag，按下不会带动窗口。 */
+  .hd { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;
+        -webkit-app-region:drag; app-region:drag; }
   .hd .tag { font-size:12px; font-weight:600; color:#378ADD; }
   .x { border:none; background:transparent; color:#9aa0a8; font-size:20px; line-height:1;
-       cursor:pointer; width:24px; height:24px; border-radius:5px; }
+       cursor:pointer; width:24px; height:24px; border-radius:5px;
+       -webkit-app-region:no-drag; app-region:no-drag; }
   .x:hover { background:#f0f2f5; color:#333; }
   .title { font-size:18px; font-weight:600; color:#1f2329; margin-bottom:8px;
            word-break:break-word; overflow-wrap:anywhere; }
@@ -33,6 +37,8 @@
            word-break:break-word; overflow-wrap:anywhere; }
   .text-link { color:#378ADD; text-decoration:underline; cursor:pointer; }
   .btns { display:flex; gap:8px; margin-top:12px; }
+  /* 所有交互控件都不参与拖窗，避免点按钮/输入时误拖动整个弹窗 */
+  button, textarea, input, a { -webkit-app-region:no-drag; app-region:no-drag; }
   button.b { flex:1; padding:9px 0; border:1px solid #dfe3e8; border-radius:5px;
              background:#fff; color:#333; font-size:13px; font-family:inherit; cursor:pointer; }
   button.b:hover { background:#f5f7fa; }

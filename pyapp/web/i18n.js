@@ -17,6 +17,8 @@
     '待办': 'To-do', '归档': 'Archive', '设置': 'Settings', '关于': 'About',
     '外观': 'Appearance', '常规': 'General', '快捷键': 'Hotkeys', '数据管理': 'Data',
     '提醒': 'Reminders', '主题': 'Theme', '跟随系统': 'Follow system',
+    '跟随系统时，随 Windows 的深浅色设置自动切换': 'When following the system, the theme switches automatically with the Windows light/dark setting',
+    '语言': 'Language', '界面语言，切换后自动重新加载': 'Interface language, reloads on change',
     '浅色': 'Light', '深色': 'Dark',
     '今天': 'Today', '本周': 'This week', '全部': 'All',
     '全选': 'Select all', '全选所有': 'Select all', '取消选择': 'Clear selection',
@@ -195,9 +197,11 @@
     return !!(el && el.closest && el.closest('[data-i18n-skip]'));
   }
 
-  // 用户数据的文本前面会带一个私有区哨兵字符，翻译函数见到就原样返回。
+  // 用户数据的文本前面会带一个零宽哨兵字符（\u200B，不可见、不占宽度），
+  // 翻译函数见到就原样返回。用零宽字符是为了不在界面上显示成方框：
+  // 早先用私有区字符 \uE000，WebView2 无对应字形会渲染成 □。
   // data-i18n-skip 是语义标记，哨兵是兜底：动态 innerHTML 场景下更可靠。
-  var USER_SENTINEL = '\uE000';
+  var USER_SENTINEL = '\u200B';
 
   function t(s) {
     if (lang !== 'en' || !s) return s;
