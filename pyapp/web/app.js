@@ -182,13 +182,12 @@ window.addEventListener('resize', () => {
 window.addEventListener('focus', scheduleMaxSync);
 // 待办是否落在「今天」或「本周」：按 [开始日, 结束日] 区间与视图范围是否相交判断。
 // 只要事项横跨今天（例如昨天开始、今天结束），今天视图就要展示。
-function currentScopeRange() {
-  // 全部视图：不做任何筛选
-  if (state.scope === 'all') return null;
+function scopeRange(scope) {
+  if (!scope || scope === 'all') return null;
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   let from, to; // 视图范围 [from, to)，左闭右开
-  if (state.scope === 'today') {
+  if (scope === 'today') {
     from = today;
     to = new Date(today); to.setDate(today.getDate() + 1);
   } else {
@@ -197,6 +196,9 @@ function currentScopeRange() {
     to = new Date(from); to.setDate(from.getDate() + 7);
   }
   return { from, to };
+}
+function currentScopeRange() {
+  return scopeRange(state.scope);
 }
 function inScope(t, range = currentScopeRange()) {
   if (!range) return true;
@@ -328,6 +330,7 @@ async function renderArchiveTree(seq) {
     arr.map(t => t.cy).filter(y => y != null))].sort((a,b)=>b-a);
   const allYears = collectYears(all);
   const years = searching ? collectYears(items) : allYears;
+  at.visibleIds = items.map(t => t.id);
   if (!at.openYears.__init) {
     if (allYears.length) at.openYears[allYears[0]] = true;
     at.openYears.__init = true;
@@ -380,11 +383,13 @@ async function renderArchiveTree(seq) {
   let html = '';
 
   if (!all.length) {
+    at.visibleIds = [];
     html += `<div class="empty"><div class="big">▤</div><p>还没有归档记录</p></div>`;
     $('content').innerHTML = html;
     return;
   }
   if (!items.length) {
+    at.visibleIds = [];
     html += `<div class="empty"><div class="big">🔍</div><p>没有匹配的归档记录</p></div>`;
     $('content').innerHTML = html;
     return;
@@ -407,7 +412,7 @@ async function renderArchiveTree(seq) {
           data-year="${year}" data-sel="${yearPicked}" data-total="${yearItems.length}"
           ${yearAllPicked?'checked':''} onclick="event.stopPropagation()"
           onchange="atToggleYearAll(${year},this.checked)"
-          aria-label="选择${year}年全部归档">
+          aria-label="${esc(I18N.yearAll(year))}">
         <span class="at-caret ${yOpen?'open':''}">▸</span>
         <b>${I18N.yearLabel(year)}</b><span class="at-num">${I18N.count(yearItems.length)}</span>
       </div>`;
@@ -569,7 +574,11 @@ window.atToggleYearAll = (year, on) => {
   refreshArchiveSelection();
 };
 window.atSelectAll = () => {
-  for (const t of (state.at.items || [])) state.at.selected[t.id] = true;
+  // 只勾选当前可见（搜索过滤后）的记录，避免搜索时全选把隐藏记录一起删掉
+  const ids = Array.isArray(state.at.visibleIds)
+    ? state.at.visibleIds
+    : (state.at.items || []).map(t => t.id);
+  for (const id of ids) state.at.selected[id] = true;
   refreshArchiveSelection();
 };
 window.atClearSelect = () => { state.at.selected = {}; refreshArchiveSelection(); };
@@ -768,7 +777,7 @@ function renderCalendar() {
   if (state.calView === 'day') {
     period.textContent = I18N.yearMonth(state.calYear, state.calMonth);
     let html = '<div class="cal-grid">' +
-      ['一','二','三','四','五','六','日'].map(d => `<div class="cal-week">${d}</div>`).join('');
+      [0,1,2,3,4,5,6].map(i => `<div class="cal-week">${esc(I18N.weekdayShort(i))}</div>`).join('');
     const first = new Date(state.calYear, state.calMonth - 1, 1);
     const offset = (first.getDay() + 6) % 7;  // 周一作为一周起点
     const start = new Date(state.calYear, state.calMonth - 1, 1 - offset);
@@ -785,7 +794,7 @@ function renderCalendar() {
     period.textContent = I18N.yearOnly(state.calYear);
     let html = '<div class="cal-cells">';
     for (let m = 1; m <= 12; m++) {
-      html += `<button type="button" class="cal-cell${m === state.calMonth ? ' sel' : ''}" onclick="calPickMonth(${m})">${m}月</button>`;
+      html += `<button type="button" class="cal-cell${m === state.calMonth ? ' sel' : ''}" onclick="calPickMonth(${m})">${esc(I18N.monthShort(m))}</button>`;
     }
     body.innerHTML = html + '</div>';
   } else {
@@ -981,17 +990,23 @@ function mondayOfISOWeek(year, week) {
 function archiveRangeTip(flt) {
   const now = new Date();
   const y = flt.year || now.getFullYear();
-  if (flt.kind === 'year') return `${y} 年 1 月 1 日 — ${y} 年 12 月 31 日`;
+  const en = window.I18N && I18N.lang() === 'en';
+  const pad = n => String(n).padStart(2, '0');
+  if (flt.kind === 'year') {
+    return en ? `${y}-01-01 — ${y}-12-31`
+              : `${y} 年 1 月 1 日 — ${y} 年 12 月 31 日`;
+  }
   if (flt.kind === 'month') {
     const m = flt.month || 1;
     const last = new Date(y, m, 0).getDate();
-    return `${y} 年 ${m} 月 1 日 — ${m} 月 ${last} 日`;
+    return en ? `${y}-${pad(m)}-01 — ${y}-${pad(m)}-${pad(last)}`
+              : `${y} 年 ${m} 月 1 日 — ${m} 月 ${last} 日`;
   }
   if (flt.kind === 'week') {
     const w = Math.min(flt.week || 1, isoWeeksInYear(y));
     const start = mondayOfISOWeek(y, w);
     const end = new Date(start); end.setDate(start.getDate() + 6);
-    return `${ymd(start)} — ${ymd(end)}（ISO 周）`;
+    return `${ymd(start)} — ${ymd(end)}` + (en ? ' (ISO week)' : '（ISO 周）');
   }
   if (flt.kind === 'this_week') {
     const day = (now.getDay() + 6) % 7;
@@ -1001,10 +1016,14 @@ function archiveRangeTip(flt) {
   }
   if (flt.kind === 'this_month') {
     const m = now.getMonth() + 1, last = new Date(now.getFullYear(), m, 0).getDate();
-    return `${now.getFullYear()} 年 ${m} 月 1 日 — ${m} 月 ${last} 日`;
+    return en ? `${now.getFullYear()}-${pad(m)}-01 — ${now.getFullYear()}-${pad(m)}-${pad(last)}`
+              : `${now.getFullYear()} 年 ${m} 月 1 日 — ${m} 月 ${last} 日`;
   }
-  if (flt.kind === 'this_year') return `${now.getFullYear()} 年 1 月 1 日 — 12 月 31 日`;
-  return '全部归档记录';
+  if (flt.kind === 'this_year') {
+    return en ? `${now.getFullYear()}-01-01 — ${now.getFullYear()}-12-31`
+              : `${now.getFullYear()} 年 1 月 1 日 — 12 月 31 日`;
+  }
+  return en ? 'All archived items' : '全部归档记录';
 }
 async function initArchiveFilter() {
   const years = await pywebview.api.archive_years();
@@ -1129,7 +1148,8 @@ $('confirmOverlay').addEventListener('click', e => {
 
 window.deleteTodo = async (id) => {
   const t = await pywebview.api.get(id);
-  askConfirm('确认删除', `确定要删除「${t ? t.title : '这条待办'}」吗？此操作不可撤销。`, async () => {
+  const name = window.I18N ? I18N.protect(t ? t.title : '这条待办') : (t ? t.title : '这条待办');
+  askConfirm('确认删除', `确定要删除「${name}」吗？此操作不可撤销。`, async () => {
     await pywebview.api.delete(id);
     if (state.page === 'archive') { state.at.loaded = false; delete state.at.selected[id]; }
     render();
@@ -1137,7 +1157,8 @@ window.deleteTodo = async (id) => {
 };
 window.restoreTodo = async (id) => {
   const t = await pywebview.api.get(id);
-  askConfirm('恢复为待办', `确定要把「${t ? t.title : '这条事项'}」恢复为待办吗？恢复后它会回到待办列表，并按原时间重新安排提醒。`, async () => {
+  const name = window.I18N ? I18N.protect(t ? t.title : '这条事项') : (t ? t.title : '这条事项');
+  askConfirm('恢复为待办', `确定要把「${name}」恢复为待办吗？恢复后它会回到待办列表，并按原时间重新安排提醒。`, async () => {
     await pywebview.api.restore(id);
     if (state.page === 'archive') { state.at.loaded = false; delete state.at.selected[id]; }
     render();
@@ -1366,7 +1387,12 @@ async function openEdit(id) {
   $('editOverlay').classList.add('show');
   setTimeout(()=>$('fTitle').focus(), 50);
 }
-$('editCancel').addEventListener('click', () => { closeTimePicker(); $('editOverlay').classList.remove('show'); });
+$('editCancel').addEventListener('click', () => {
+  closeTimePicker();
+  $('editOverlay').classList.remove('show');
+  // 取消编辑时提醒窗可能已经改过数据，回到列表前重新渲染一次避免显示旧内容
+  render();
+});
 // 新建/编辑待办弹窗不再因点击遮罩关闭，避免误点背景丢失已填写内容；
 // 时间选择器仍由它自己的 document 点击监听负责关闭。
 $('editSave').addEventListener('click', async () => {
@@ -1402,8 +1428,19 @@ $('editSave').addEventListener('click', async () => {
   clearTimeout(searchTimer);
   state.search = '';
   $('search').value = '';
-  toast('已保存', title);
-  render();
+  // 17 点后新建默认排到明天，若当前还在「今天」视图会被过滤掉、看着像没反应：
+  // 自动切到能看见这条待办的视图（今天 → 本周 → 全部）。
+  let switched = false;
+  if (state.page === 'todos') {
+    const sample = { start_at, due_at, status: 0 };
+    const fits = sc => inScope(sample, scopeRange(sc));
+    if (!fits(state.scope)) {
+      const target = ['today', 'week', 'all'].find(fits) || 'all';
+      if (target !== state.scope) { window.setScope(target); switched = true; }
+    }
+  }
+  toast('已保存', window.I18N ? I18N.protect(title) : title, true);
+  if (!switched) render();
 });
 
 // ---------- 提醒弹窗 ----------
@@ -1864,17 +1901,33 @@ window.rollbackUpdate = () => {
   }, { okText: '回退版本' });
 };
 async function consumeUpdateResult() {
-  let r;
-  try { r = await pywebview.api.consume_update_status(); }
-  catch (e) { return; }
-  if (!r || !r.state || r.state === 'running') return;
-  if (r.state === 'success') {
-    toast(r.kind === 'rollback' ? '回退成功' : '更新成功', '', true);
-  } else if (r.state === 'failed') {
-    toast(r.kind === 'rollback' ? '回退失败' : '更新失败',
-          r.kind === 'rollback' ? (r.message || '') : '已自动回退到旧版本', true);
-  } else if (r.state === 'pending') {
-    toast('更新已开始', '后台仍在处理中', true);
+  // 新进程启动时更新器还在校验/重启（running）；必须等终态出来再提示并删除状态文件，
+  // 否则只能看到 running，真正的成功/失败会拖到下一次启动才弹。
+  let announced = false;
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 35000) {
+    let r;
+    try { r = await pywebview.api.consume_update_status(); }
+    catch (e) { return; }
+    if (!r || !r.state) return;
+    if (r.state === 'success') {
+      toast(r.kind === 'rollback' ? '回退成功' : '更新成功', '', true);
+      return;
+    }
+    if (r.state === 'failed') {
+      toast(r.kind === 'rollback' ? '回退失败' : '更新失败',
+            r.kind === 'rollback' ? (r.message || '') : '已自动回退到旧版本', true);
+      return;
+    }
+    if (r.state === 'pending' || r.state === 'running') {
+      if (!announced) {
+        announced = true;
+        toast('更新已开始', '后台仍在处理中', true);
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      continue;
+    }
+    return;
   }
 }
 window.backupData = async () => {
@@ -1886,8 +1939,14 @@ window.restoreData = () => {
   askConfirm('恢复数据', '会覆盖当前全部待办和归档，覆盖前先备份现在这份。确定恢复吗？', async () => {
     const r = await pywebview.api.restore_data();
     if (r.ok) {
+      // 恢复后清掉前端残留的旧提醒浮窗状态，避免旧提醒还挂在界面上
+      clearTimeout(state.remindHideTimer);
+      state.remindData = null;
+      const ro = $('remindOverlay');
+      if (ro) ro.classList.remove('show');
       // 恢复后重新触发迁移并刷新界面
       state.at.loaded = false;
+      state.at.selected = {};
       render();
     }
     if (state.page === 'settings') {
@@ -1926,13 +1985,14 @@ $('content').addEventListener('change', e => {
 });
 window.toggleAutoBackup = async (el) => {
   const info = await pywebview.api.get_backup_info();
-  if (!info.enabled && !info.dir) {
-    // 首次开启：先选目录
+  const want = !info.enabled;
+  if (want && (!info.dir || !info.dir_exists)) {
+    // 首次开启或原目录已被删除：先选一个新目录，取消则不开启
     const dir = await pywebview.api.choose_backup_dir();
     if (!dir) return; // 取消则不开启
     await pywebview.api.set_backup_dir(dir);
   }
-  const on = await pywebview.api.set_auto_backup(!info.enabled);
+  const on = await pywebview.api.set_auto_backup(want);
   el.classList.toggle('on', on);
   el.setAttribute('aria-checked', on ? 'true' : 'false');
   const row = $('backupDirRow');

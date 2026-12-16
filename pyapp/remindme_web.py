@@ -68,6 +68,9 @@ def app_dir():
 
 DB_PATH = os.path.join(app_dir(), "remindme.db")
 SETTINGS_PATH = os.path.join(app_dir(), "settings.json")
+# settings.json 会被界面线程、备份线程和提醒线程同时读写；所有读写都在此锁内完成，
+# 避免 load → 改 → save 互相覆盖，或写到一半被另一个线程读到半截 JSON。
+_SETTINGS_LOCK = threading.RLock()
 LOG_PATH = os.path.join(app_dir(), "runtime.log")
 NOSANDBOX_FLAG = os.path.join(app_dir(), "webview2_nosandbox.flag")
 # 存在这个文件就关掉 GPU 硬件加速（软件渲染），GPU 进程能省一百多 MB
@@ -231,18 +234,43 @@ def res_path(rel):
     return os.path.join(root, rel)
 
 def load_settings():
-    try:
-        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    with _SETTINGS_LOCK:
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 def save_settings(s):
-    try:
-        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
-            json.dump(s, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    """原子写盘：先写同目录临时文件，再 os.replace 覆盖，避免写坏或读到半截。"""
+    if not isinstance(s, dict):
+        s = {}
+    tmp = SETTINGS_PATH + ".tmp"
+    with _SETTINGS_LOCK:
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(s, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, SETTINGS_PATH)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+
+def update_settings(mutator):
+    """在同一把锁里完成一次 load → 修改 → save，避免并发写互相覆盖。"""
+    with _SETTINGS_LOCK:
+        s = load_settings()
+        result = mutator(s)
+        save_settings(s)
+        return result
 
 
 # ---------------- 多语言（后端可见文案） ----------------
@@ -299,7 +327,6 @@ _BACKEND_EN = {
 def current_lang():
     """界面语言：settings.json 的 language，缺省中文。"""
     return "en" if load_settings().get("language") == "en" else "zh"
-
 
 def L(text):
     """把后端用户可见文案翻成当前界面语言。"""
@@ -769,12 +796,31 @@ def rollback_update():
 
 
 def consume_update_status():
-    """新启动时读一次更新结果并清掉状态文件，避免下次又弹同一个提示。"""
+    """读取更新结果。
+
+    pending / running 是更新器还没干完的中间态：不能读一次就删掉状态文件，
+    否则新进程启动时只看到 running，真正的 success / failed 要等下一次启动才弹。
+    中间态原样保留给前端轮询；只有终态（success / failed）或明显过期的残留才删除。
+    """
     try:
         with open(UPDATE_STATUS, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            os.remove(UPDATE_STATUS)
+            return {"state": ""}
+        state = str(data.get("state") or "")
+        if state in ("pending", "running"):
+            # 更新器异常退出/被杀时文件会一直停在中间态，超过 60 秒视为过期清掉
+            try:
+                age = time.time() - os.path.getmtime(UPDATE_STATUS)
+            except OSError:
+                age = 0
+            if age > 60:
+                os.remove(UPDATE_STATUS)
+                return {"state": ""}
+            return data
         os.remove(UPDATE_STATUS)
-        return data if isinstance(data, dict) else {"state": ""}
+        return data
     except FileNotFoundError:
         return {"state": ""}
     except Exception as e:
@@ -915,6 +961,84 @@ def backup_file_time(name):
         return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M")
     except ValueError:
         return None
+
+
+def backup_db_to_file(dst_path):
+    """用 SQLite 在线备份 API 把当前库安全复制到 dst_path。
+
+    不能直接 shutil.copy2：其他线程可能正在写库，拷出来的文件可能处于不一致状态。
+    SQLite backup API 会自动处理并发写锁；先写同目录临时文件再原子替换，
+    即使中途失败也不会留下半截备份文件。
+    """
+    dst_path = os.path.abspath(dst_path)
+    parent = os.path.dirname(dst_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = dst_path + ".tmp_%d_%d" % (os.getpid(), int(time.time() * 1000))
+    src = dst = None
+    try:
+        src = sqlite3.connect(DB_PATH, timeout=30)
+        dst = sqlite3.connect(tmp, timeout=30)
+        with dst:
+            src.backup(dst)
+        dst.close(); dst = None
+        src.close(); src = None
+        os.replace(tmp, dst_path)
+    except Exception:
+        try:
+            if dst is not None:
+                dst.close()
+        except Exception:
+            pass
+        try:
+            if src is not None:
+                src.close()
+        except Exception:
+            pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def restore_db_from_file(src_path):
+    """校验用户选择的 .db 后，用 SQLite backup API 恢复进当前库。
+
+    返回 (ok, error_message_key)；error_message_key 为中文原文，由调用方按语言翻译。
+    """
+    src = None
+    dst = None
+    try:
+        src = sqlite3.connect(src_path, timeout=30)
+        cols = {r[1] for r in src.execute("PRAGMA table_info(todos)")}
+        if "title" not in cols:
+            return False, "所选文件不是有效的 RemindMe 数据库"
+        try:
+            chk = src.execute("PRAGMA quick_check").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                return False, "所选文件不是有效的 RemindMe 数据库"
+        except sqlite3.DatabaseError:
+            return False, "所选文件不是有效的 RemindMe 数据库"
+        dst = sqlite3.connect(DB_PATH, timeout=30)
+        with dst:
+            src.backup(dst)
+        return True, ""
+    except Exception as e:
+        _log("恢复数据库失败：%s" % e)
+        return False, "所选文件不是有效的 RemindMe 数据库"
+    finally:
+        try:
+            if dst is not None:
+                dst.close()
+        except Exception:
+            pass
+        try:
+            if src is not None:
+                src.close()
+        except Exception:
+            pass
 
 # ---------------- 全局快捷键（可自定义） ----------------
 # 存 settings.json 里的 hotkey_new / hotkey_toggle，值形如 "ctrl+alt+n"（规范化后的字符串）
@@ -1506,6 +1630,23 @@ class Database:
                     next_due = base + step
                     if t.get("start_at") and t.get("due_at"):
                         next_start = next_due - (self._dt(t["due_at"]) - self._dt(t["start_at"]))
+                # 逾期很久的重复待办（例如三天前的「每天」到今天才完成）：
+                # 只推进一期的话新待办仍然落在过去，会立刻显示逾期并连续弹提醒。
+                # 持续推进，直到下一次结束时间晚于当前时间（上限 1000 期防止异常配置死循环）。
+                guard = 0
+                while next_due and next_due <= now_dt and guard < 1000:
+                    step_base = next_start or next_due
+                    ns, nd = self._next_occurrence(rule, cfg, step_base)
+                    if not nd:
+                        # 无配置回退时按固定步长继续推进
+                        step = {'daily': timedelta(days=1), 'weekly': timedelta(weeks=1),
+                                'monthly': timedelta(weeks=4)}.get(rule, timedelta(days=1))
+                        nd = next_due + step
+                        ns = (next_start + step) if next_start else None
+                    if nd <= next_due:
+                        break  # 防御：规则异常没有前进，避免死循环
+                    next_start, next_due = ns, nd
+                    guard += 1
                 if next_due:
                     # 同一条重复待办的下一条只允许存在一份：若已有「同标题+同规则+同配置+
                     # 同结束时间」的未完成项，就不再插入，避免历史重复数据继续翻倍
@@ -2182,16 +2323,21 @@ class Api:
         return load_settings().get(key)
 
     def set_setting(self, key, value):
-        s = load_settings(); s[key] = value; save_settings(s)
+        update_settings(lambda s: s.__setitem__(key, value))
 
     def set_dnd(self, enabled, start, end):
         """保存免打扰设置并回显归一化后的值；非法时间回落到默认值。"""
-        s = load_settings()
-        s["dnd_enabled"] = bool(enabled)
-        s["dnd_start"] = _norm_hhmm(start, DND_DEFAULT_START)
-        s["dnd_end"] = _norm_hhmm(end, DND_DEFAULT_END)
-        save_settings(s)
-        return {"enabled": s["dnd_enabled"], "start": s["dnd_start"], "end": s["dnd_end"]}
+        def apply(s):
+            s["dnd_enabled"] = bool(enabled)
+            s["dnd_start"] = _norm_hhmm(start, DND_DEFAULT_START)
+            s["dnd_end"] = _norm_hhmm(end, DND_DEFAULT_END)
+        # 归一化结果需要回显，直接在锁内取一次最终值
+        out = {}
+        def apply_and_capture(s):
+            apply(s)
+            out.update(s)
+        update_settings(apply_and_capture)
+        return {"enabled": out["dnd_enabled"], "start": out["dnd_start"], "end": out["dnd_end"]}
 
     def play_test_sound(self):
         """设置页的「试听」按钮：不受提醒开关影响，点了就一定响一次。"""
@@ -2257,24 +2403,24 @@ class Api:
             return {"ok": False, "error": L("与「") + L(HOTKEY_LABELS[other]) + L("」的快捷键重复"),
                     "combo": norm}
         prev = s.get("hotkey_" + action) or DEFAULT_HOTKEYS[action]
-        s["hotkey_" + action] = norm
-        save_settings(s)
+        def set_key(x, val):
+            x["hotkey_" + action] = val
+        update_settings(lambda x: set_key(x, norm))
         st = self._app.reload_hotkeys().get(action) or {}
         if st.get("ok"):
             return {"ok": True, "combo": norm, "error": ""}
         # 注册不上（被占用/系统保留）：回滚设置并恢复原来的注册，避免设置页显示成功却按不出来
-        s["hotkey_" + action] = prev
-        save_settings(s)
+        update_settings(lambda x: set_key(x, prev))
         self._app.reload_hotkeys()
         return {"ok": False, "combo": prev,
                 "error": st.get("error") or L("该组合可能被其他程序占用")}
 
     def reset_hotkeys(self):
         """两项快捷键一起恢复默认。"""
-        s = load_settings()
-        for action, combo in DEFAULT_HOTKEYS.items():
-            s["hotkey_" + action] = combo
-        save_settings(s)
+        def apply(x):
+            for action, combo in DEFAULT_HOTKEYS.items():
+                x["hotkey_" + action] = combo
+        update_settings(apply)
         st = self._app.reload_hotkeys()
         bad = [L(HOTKEY_LABELS[a]) for a, v in st.items() if not v.get("ok")]
         return {"ok": not bad, "hotkeys": self.get_hotkeys(),
@@ -2344,7 +2490,7 @@ class Api:
         if not str(path).lower().endswith('.db'):
             path = str(path) + '.db'
         try:
-            shutil.copy2(DB_PATH, path)
+            backup_db_to_file(path)
             return {"ok": True, "msg": L("已备份到 ") + str(path)}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
@@ -2404,7 +2550,8 @@ class Api:
         return self._normalize_dir(result)
 
     def set_backup_dir(self, path):
-        s = load_settings(); s["backup_dir"] = self._normalize_dir(path); save_settings(s)
+        d = self._normalize_dir(path)
+        update_settings(lambda s: s.__setitem__("backup_dir", d))
 
     def open_backup_dir(self):
         """设置页「打开」按钮：用资源管理器打开当前自动备份目录。"""
@@ -2419,19 +2566,20 @@ class Api:
             return {"ok": False, "msg": L("打开目录失败：") + str(e)}
 
     def set_auto_backup(self, enabled):
-        s = load_settings(); s["auto_backup"] = bool(enabled); save_settings(s)
-        return bool(enabled)
+        enabled = bool(enabled)
+        update_settings(lambda s: s.__setitem__("auto_backup", enabled))
+        return enabled
 
     def set_backup_keep(self, days):
         """设置备份保留时长：7 ~ 180 天，越界自动收敛。返回生效的天数。"""
         value = clamp_backup_keep_days(days)
-        s = load_settings(); s["backup_keep_days"] = value; save_settings(s)
-        # 改小保留时长后立刻清一次旧文件，用户不用等第二天的例行检查才看到效果
-        backup_dir = self._normalize_dir(s.get("backup_dir", ""))
-        if s.get("auto_backup") and backup_dir and os.path.isdir(backup_dir):
-            self._prune_backups(backup_dir, value)
-            s["backup_prune_day"] = datetime.now().strftime("%Y-%m-%d")
-            save_settings(s)
+        def apply(s):
+            s["backup_keep_days"] = value
+            backup_dir = self._normalize_dir(s.get("backup_dir", ""))
+            if s.get("auto_backup") and backup_dir and os.path.isdir(backup_dir):
+                self._prune_backups(backup_dir, value)
+                s["backup_prune_day"] = datetime.now().strftime("%Y-%m-%d")
+        update_settings(apply)
         return value
 
     def get_backup_info(self):
@@ -2446,10 +2594,12 @@ class Api:
         if last and not due:
             nxt = (last + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
         backup_dir = self._normalize_dir(s.get("backup_dir", ""))
+        dir_exists = bool(backup_dir and os.path.isdir(backup_dir))
         files = self._list_backups(backup_dir)
         return {
             "enabled": bool(s.get("auto_backup", False)),
             "dir": backup_dir,
+            "dir_exists": dir_exists,
             "last": last.strftime("%Y-%m-%d %H:%M") if last else "",
             "keep": keep,
             "due": due,
@@ -2513,8 +2663,9 @@ class Api:
         keep = clamp_backup_keep_days(s.get("backup_keep_days", s.get("backup_interval_days")))
         removed = self._prune_backups(backup_dir, keep)
         # 无论这次删掉几份都记为「今天已检查」，避免目录不可写时每 60 秒重试刷日志
-        s["backup_prune_day"] = today
-        save_settings(s)
+        def mark(x):
+            x["backup_prune_day"] = today
+        update_settings(mark)
         _log(f"每日清理备份：保留 {keep} 天，删除 {removed} 份")
         return removed
 
@@ -2531,8 +2682,8 @@ class Api:
             return
         # 顺手把旧格式（数组）的目录规整成字符串，避免每次都走兼容分支
         if s.get("backup_dir") != backup_dir:
-            s["backup_dir"] = backup_dir
-            save_settings(s)
+            d = backup_dir
+            update_settings(lambda x: x.__setitem__("backup_dir", d))
         now = datetime.now()
         hour_stamp = now.strftime("%Y%m%d_%H")
         last = parse_backup_stamp(s.get("last_backup"))
@@ -2540,13 +2691,23 @@ class Api:
             return  # 本小时已经备份过
         if s.get("backup_last_try") == hour_stamp:
             return  # 本小时已尝试过（失败时不要每分钟重试）
-        s["backup_last_try"] = hour_stamp
-        save_settings(s)
+        # 标记本小时已尝试与读取状态在同一把锁里完成，避免和界面线程互相覆盖
+        claimed = {}
+        def claim(x):
+            if x.get("backup_last_try") == hour_stamp:
+                return
+            x["backup_last_try"] = hour_stamp
+            claimed["ok"] = True
+        update_settings(claim)
+        if not claimed.get("ok"):
+            return
         try:
             path = os.path.join(backup_dir, f"RemindMe备份_{now:%Y%m%d_%H%M}.db")
-            shutil.copy2(DB_PATH, path)
-            s["last_backup"] = now.strftime("%Y-%m-%d %H:%M")
-            save_settings(s)
+            backup_db_to_file(path)
+            last_text = now.strftime("%Y-%m-%d %H:%M")
+            def mark_done(x):
+                x["last_backup"] = last_text
+            update_settings(mark_done)
             _log(f"自动备份成功：{path}")
         except Exception as e:
             _log(f"自动备份失败：{e}")
@@ -2559,24 +2720,23 @@ class Api:
             return {"ok": False, "msg": L("已取消")}
         path = result if isinstance(result, str) else result[0]
         try:
-            # 校验是有效 sqlite 且含 todos 表
-            check = sqlite3.connect(path)
-            cols = {r[1] for r in check.execute("PRAGMA table_info(todos)")}
-            check.close()
-            if 'title' not in cols:
-                return {"ok": False, "msg": L("所选文件不是有效的 RemindMe 数据库")}
-            # 先备份当前库
-            bak = DB_PATH + '.bak'
-            try:
-                shutil.copy2(DB_PATH, bak)
-            except Exception:
-                pass
-            shutil.copy2(path, DB_PATH)
-            # 触发迁移，兼容旧备份缺少的新字段
-            self._db = Database(DB_PATH)
-            # 后台线程（提醒循环、备份循环）拿的是 app.db，这里一起换掉，
-            # 免得恢复后新提醒还按旧连接去读
-            self._app.db = self._db
+            # 恢复期间暂停常规提醒轮询，避免旧提醒在新库上弹出或写入提示状态
+            with self._app._poll_lock:
+                # 先备份当前库（用 SQLite backup API，不能直接拷贝正在使用的文件）
+                try:
+                    backup_db_to_file(DB_PATH + '.bak')
+                except Exception as e:
+                    _log("恢复前备份当前库失败：%s" % e)
+                ok, err_key = restore_db_from_file(path)
+                if not ok:
+                    return {"ok": False, "msg": L(err_key)}
+                # 触发迁移，兼容旧备份缺少的新字段
+                self._db = Database(DB_PATH)
+                # 后台线程（提醒循环等）拿的是 app.db，这里一起换掉，
+                # 免得恢复后新提醒还按旧连接去读
+                self._app.db = self._db
+            # 清空旧提醒队列、关闭正在显示的提醒窗，避免旧库的提醒残留
+            self._app.reset_after_restore()
             return {"ok": True, "msg": L("备份已恢复，界面将重新加载")}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
@@ -2640,7 +2800,8 @@ class Api:
         items = self._db.by_ids(ids)
         if not items:
             return {"ok": False, "msg": L("没有选中的归档记录")}
-        return self._write_export(fmt, items, f"勾选{len(items)}条")
+        label = ("%d selected" % len(items)) if current_lang() == "en" else f"勾选{len(items)}条"
+        return self._write_export(fmt, items, label)
 
 # ---------------- 托盘 + 提醒 ----------------
 class App:
@@ -3068,7 +3229,10 @@ class App:
             p = self._reminder_queue.pop(0)
             self._reminder_showing = True
             self._reminder_shown_at = time.time()
-        payload = json.dumps(p, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
+        payload_data = dict(p)
+        payload_data["theme"] = resolved_theme()
+        payload_data["lang"] = current_lang()
+        payload = json.dumps(payload_data, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
         # 提醒声音功能已移除：提醒弹出时不再播放提示音（play_chime 保留但不再调用）。
         # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到
         try:
@@ -3122,6 +3286,31 @@ class App:
         if dropped:
             _log("已点进行中：丢弃队列中同一条待办的 %d 条提醒" % dropped)
         return dropped
+
+    def reset_after_restore(self):
+        """恢复数据后清掉旧库留下的提醒状态，避免旧提醒继续弹出或误操作新库。"""
+        with self._reminder_lock:
+            self._reminder_queue.clear()
+        self._reminder_showing = False
+        self._pending_show = False
+        self._reminder_visible = False
+        self._last_poll_ts = None
+        self._dnd_hold_pending = False
+        # 不在 JS 桥接调用栈里直接 evaluate_js（可能和 UI 线程互等），延迟一点再清窗口
+        t = threading.Timer(0.05, self._reset_reminder_windows)
+        t.daemon = True
+        t.start()
+
+    def _reset_reminder_windows(self):
+        try:
+            if self.remind_win:
+                try:
+                    self.remind_win.evaluate_js("window.resetReminder && window.resetReminder()")
+                except Exception:
+                    pass
+                self.remind_win.hide()
+        except Exception as e:
+            _log("恢复后隐藏提醒窗失败：%s" % e)
 
     def auto_backup_loop(self):
         """每 60 秒调用一次 auto_backup_tick：本小时还没备份过就备一份。
@@ -3206,8 +3395,7 @@ def save_window_rect(hwnd=None, force=False):
         old = _rect_list(s.get("win_rect"))
         if (not force) and old and all(abs(a - b) <= 2 for a, b in zip(old, rect)):
             return False
-        s["win_rect"] = list(rect)
-        save_settings(s)
+        update_settings(lambda x: x.__setitem__("win_rect", list(rect)))
         _log(f"记录窗口位置：{rect}")
         return True
     except Exception as e:
@@ -3778,12 +3966,13 @@ def main():
     remind_html = res_path(os.path.join("web", "reminder.html"))
     sw, sh = screen_size()
     rw, rh = 400, 300
+    remind_bg = "#202020" if resolved_theme() == "dark" else "#FFFFFF"
     app.remind_win = webview.create_window(
         "待办提醒", remind_html, js_api=api,
         width=rw, height=rh, x=sw - rw - 16, y=16,
         frameless=True, on_top=True, hidden=True, resizable=False,
         easy_drag=False,  # 关掉整窗可拖：否则完成情况输入框/按钮按下也会拖动窗口
-        background_color="#FFFFFF", text_select=False)
+        background_color=remind_bg, text_select=False)
     def on_remind_closing():
         # 提醒窗点关闭只隐藏，不销毁（返回 False 取消关闭）。
         # 必须同时释放队列占位：否则被 Alt+F4 关掉的这条会一直占着「正在显示」，

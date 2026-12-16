@@ -20,7 +20,7 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 
 - **Create / edit / delete**. The dialog fields are ordered Title, Notes, Repeat rule, Remind-before, then Start → End time (minute precision). Repeat comes before the time fields: once you pick Daily / Weekly / Monthly, the repeat configuration determines the time and the Time row is hidden. Repeat and Remind-before sit side by side, and start/end share one row, making the dialog about one third shorter than before. New items default to "Today 09:00 → 17:00", with the two time fields linked in both directions.
 - **Time picker**: click a time box to open two columns for hour and minute. A single click writes the value (you can click hour then minute in succession); double-clicking any item confirms and closes the picker. Clicking outside or pressing Esc also confirms. WebView2 renders native `input[type=time]` popups internally, so double-click-to-confirm cannot be added there — the time box is a read-only text field with a custom-drawn picker instead.
-- **Time range switcher**: Today / This week / All, with a sliding animation. Only items intersecting the selected range are shown, so items spanning across days are never missed.
+- **Time range switcher**: Today / This week / All, with a sliding animation. Only items intersecting the selected range are shown, so items spanning across days are never missed. When saving, if the current view cannot show the new to-do (for example, one created in "Today" after 17:00 defaults to 09:00 tomorrow), the app switches to a view that can show it and shows a "Saved" toast instead of appearing unresponsive.
 - **Status colors** follow progress, evaluated in this order: marked "In progress" → Overdue → Start time not yet reached → Due today → Started → Not started ("In progress" takes priority over red overdue, so the list turns green immediately after you click it in a reminder). The four colors are:
   - **Red · Overdue**: end time has passed;
   - **Orange · Due today**: ends today but not started yet, as a nudge;
@@ -31,19 +31,20 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 
 ### Reminders
 
-- **Desktop reminder window**: a separate borderless, always-on-top window in the top-right corner, independent of the main window. Its height adapts to content; if notes are long, only the notes area scrolls, capped at 82% of the available height.
+- **Desktop reminder window**: a separate borderless, always-on-top window in the top-right corner, independent of the main window. Its height adapts to content; if notes are long, only the notes area scrolls, capped at 82% of the available height. Its colors follow the light/dark theme (a dark card in dark mode), and all reminder-window text is translated in English mode while user-entered titles and notes are never translated.
 - **Stay mode**: either "auto-dismiss after 10 seconds on top" or "stay on top until closed manually".
 - **Draggable reminder window**: drag by its title bar; the notes area, completion input, and buttons never trigger a window drag.
 - **Do-not-disturb (DND) period** with configurable start and end times, including across midnight (e.g. 22:00 → 08:00). Reminders due during the period are not shown or notified, and are all delivered after it ends; follow-ups still run once a day.
 - **Merged reminders after sleep / DND**: missed reminders are combined into one summary window, where you can act on each item ("In progress" / "Done"), or "Open main window" / "Later" (snooze the whole batch by one hour without losing anything).
 - **Dismissed but not handled = remind again in 1 hour**: clicking ×, pressing Esc, or the 10-second timeout all snooze by one hour instead of consuming the reminder.
 - **Two actions**: In progress / Done. Clicking "In progress" cancels all remaining reminders for that item (start / end / follow-up) and the main list refreshes to green "In progress" immediately; when completing, you can enter a completion note.
+- **Repeating items advance to the next future occurrence**: completing a daily / weekly / monthly to-do that is several days overdue moves the next occurrence forward to the nearest one after the current time instead of leaving it in the past.
 - **Follow-up for items not started**: an item whose start time has passed and which was not marked "In progress" is followed up daily at 09:00, until you start or finish it. An item created with a start time already in the past triggers one follow-up immediately after saving rather than waiting for the poll. The follow-up window shows "Followed up N times", at most once per day; if a start/end reminder already fired in the same round, the follow-up silently defers instead of popping up twice. Clicking × means "not today" — it returns at 09:00 the next day.
 
 ### Archive
 
 - Completed items move to the archive automatically, displayed as a tree by Year → Week / Month, with **the newest group at the top and expanded by default**.
-- The toolbar switches globally between Week / Month grouping (with a slider animation) and supports search.
+- The toolbar switches globally between Week / Month grouping (with a slider animation) and supports search. After filtering by search, "Select all" only selects the currently visible results; hidden records are never batch-deleted or exported.
 - **Selection only via the checkbox at the start of a row**: single- or double-clicking a row never selects it. Year and group headers also have checkboxes for select-all (with an indeterminate state). Double-click a row for a read-only detail view.
 - **Toolbar**: `N selected · Select all · Clear · Delete · Export` plus the Week / Month switch. Buttons are icon + text, with no background until hover, when a light gray surface fades in; "Clear" only clears the selection and never touches data (hence not "Clear data").
 - **Export**: export selected records to Excel or TXT (UTF-8 with BOM, so Excel opens it without mojibake).
@@ -55,17 +56,18 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 - **Backup directory** is configurable; **retention** can be 7 / 15 / 30 (default) / 90 / 180 days.
 - **Expired backups are cleaned once a day**: on the first run of a day, automatic backups older than the retention period are deleted (days when the app was closed are made up within a minute after the next launch); shortening the retention triggers an immediate cleanup.
 - Only files named `RemindMe备份_YYYYMMDD_HHMM.db` are cleaned; other files you placed in the directory are untouched.
-- Manual backup / restore; the current data is backed up automatically before a restore. An unwritable directory is not retried repeatedly within the same hour.
+- Manual backup / restore; backups use the SQLite online backup API so a consistent copy is produced even while the app is running, written to a temp file and atomically replaced. Restore validates the backup file first, backs up the current data automatically, and clears stale reminders from the UI afterwards so old reminders do not pop up again. An unwritable directory is not retried repeatedly within the same hour; turning on auto backup when the backup directory is missing prompts you to choose one first.
+- Settings reads and writes are locked and atomic, so concurrent background threads updating settings never overwrite each other.
 - Settings shows the last backup, next backup time, and the number of existing copies.
 
 ### App update
 
 - In Settings, "App update → Check for updates" reads the latest GitHub Releases version and compares it with the built-in version; "Download and install" appears only when a newer version exists.
-- The downloaded exe is verified by file size, PE header, and the SHA-256 provided by the GitHub asset. Replacement is performed by a separate updater after this app exits, followed by an automatic restart; to-do data is unaffected.
+- The downloaded exe is verified by file size, PE header, and the SHA-256 provided by the GitHub asset. Replacement is performed by a separate updater after this app exits, followed by an automatic restart; to-do data is unaffected. The updater's status file distinguishes in-progress from final states, so the new version waits until the update actually finishes (success / failure) before reporting the result instead of showing it one launch cycle late.
 - If the new version fails to start, the updater automatically restores the old one and restarts; you can also click "Roll back" at any time (the exe directory keeps the last 5 `.bak_` copies).
 - Downloads try the GitHub direct link first, then fall back to the GitHub API asset channel; if the network is unavailable, an error is shown and local use continues normally.
 - Check results are cached in memory for 3 minutes and persisted to disk. On GitHub rate limiting (403 / 429), a missing repository, or a network failure, the last successful result is returned with a "last checked result" note instead of a vague "network failure". A cache from a different app version is discarded.
-- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag must match it (currently `v0.1.1`) for the update check to recognize a new version.
+- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag must match it (currently `v0.1.2`) for the update check to recognize a new version.
 
 ### Interface
 

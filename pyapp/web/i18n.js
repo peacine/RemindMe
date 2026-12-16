@@ -177,6 +177,28 @@
     '确定要把「': 'Restore "', '」恢复为待办吗？恢复后它会回到待办列表，并按原时间重新安排提醒。': '" as a to-do? It will return to the list with reminders rescheduled.',
     '确定要彻底删除选中的 ': 'Permanently delete the selected ',
     '条归档记录吗？此操作不可撤销。': ' archived items? This cannot be undone.',
+    '中文': 'Chinese',
+    '已保存': 'Saved', '未设置': 'Not set', '恢复': 'Restore',
+    '删除选中': 'Delete selected',
+    '完成失败': 'Could not complete', '完成失败：': 'Could not complete: ',
+    '待办已移入归档': 'Moved to archive',
+    '已推迟 ': 'Snoozed ', '已催办 ': 'Reminded ', ' 次': ' times',
+    '今天没有待办': 'No to-dos today', '本周没有待办': 'No to-dos this week',
+    '全部没有待办': 'No to-dos at all',
+    '（暂时无法在线检查，显示上次结果）': ' (live check unavailable; showing the last result)',
+    '打开主界面': 'Open main window', '稍后处理': 'Later',
+    '完成情况（可选，便于日后回顾）': 'Completion note (optional, for later review)',
+    '每日催办': 'Daily reminder',
+    '⏰ 提醒汇总': '⏰ Reminder summary',
+    '⏰ 待办催办': '⏰ To-do follow-up',
+    '⏰ 开始提醒': '⏰ Start reminder',
+    '⏰ 结束提醒': '⏰ End reminder',
+    '这些是唤醒或免打扰期间攒下的提醒': 'Reminders collected while asleep or during Do Not Disturb',
+    '已逾期，还没开始': 'Overdue and not started',
+    '开始时间已过，还没开始': 'Start time passed and not started',
+    '关闭（明天再提醒）': 'Close (remind again tomorrow)',
+    '（ISO 周）': ' (ISO week)',
+    '已取消': 'Cancelled',
     '正在读取待办…': 'Loading to-dos…',
     '重新加载': 'Reload', '切换语言后界面会重新加载': 'The interface reloads after switching language'
   };
@@ -201,18 +223,31 @@
   // 翻译函数见到就原样返回。用零宽字符是为了不在界面上显示成方框：
   // 早先用私有区字符 \uE000，WebView2 无对应字形会渲染成 □。
   // data-i18n-skip 是语义标记，哨兵是兜底：动态 innerHTML 场景下更可靠。
+  // 成对哨兵（protect）只保护中间的用户文本，外面的静态句子照常翻译。
   var USER_SENTINEL = '\u200B';
 
-  function t(s) {
-    if (lang !== 'en' || !s) return s;
-    if (isUserData(currentNode)) return s;
-    if (String(s).indexOf(USER_SENTINEL) >= 0) return s;
-    var out = String(s);
+  function translatePlain(out) {
     for (var i = 0; i < KEYS.length; i++) {
       var k = KEYS[i];
       if (out.indexOf(k) >= 0) out = out.split(k).join(EN[k]);
     }
     return out;
+  }
+
+  function t(s) {
+    if (lang !== 'en' || !s) return s;
+    if (isUserData(currentNode)) return s;
+    var str = String(s);
+    if (str.indexOf(USER_SENTINEL) < 0) return translatePlain(str);
+    // 按哨兵分段：偶数段翻译，奇数段是受保护的用户原文（成对时中间段受保护，
+    // 单个前缀时其后整段都受保护，与旧用法兼容）
+    var parts = str.split(USER_SENTINEL);
+    for (var i = 0; i < parts.length; i += 2) parts[i] = translatePlain(parts[i]);
+    return parts.join(USER_SENTINEL);
+  }
+
+  function protect(s) {
+    return USER_SENTINEL + String(s == null ? '' : s) + USER_SENTINEL;
   }
 
   function translateAttrs(el) {
@@ -298,6 +333,7 @@
 
   global.I18N = {
     t: t,
+    protect: protect,
     lang: function () { return lang; },
     setLang: setLang,
     syncFromBackend: syncFromBackend,
@@ -310,7 +346,20 @@
     month: function (n) { return lang === 'en' ? 'Month ' + n : n + ' 月'; },
     yearLabel: function (n) { return lang === 'en' ? String(n) : n + ' 年'; },
     yearMonth: function (y, m) { return lang === 'en' ? y + ' / ' + m : y + '年 ' + m + '月'; },
-    yearOnly: function (y) { return lang === 'en' ? String(y) : y + '年'; }
+    yearOnly: function (y) { return lang === 'en' ? String(y) : y + '年'; },
+    weekdayShort: function (i) {
+      return lang === 'en'
+        ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][i] || ''
+        : ['一', '二', '三', '四', '五', '六', '日'][i] || '';
+    },
+    monthShort: function (n) {
+      return lang === 'en'
+        ? ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][n - 1] || String(n)
+        : n + ' 月';
+    },
+    yearAll: function (y) {
+      return lang === 'en' ? 'Select all archived items in ' + y : '选择' + y + '年全部归档';
+    }
   };
 
   setLang(global.localStorage.getItem('remindme_lang') || 'zh');

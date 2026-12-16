@@ -5,13 +5,34 @@
 <title>待办提醒</title>
 <style>
   * { box-sizing:border-box; margin:0; padding:0; }
+  /* 主题变量：浅色默认；深色跟随应用设置（showReminder 传入 data-theme），
+     也兼容系统深色而脚本还没设置主题的首帧。 */
+  :root {
+    --bg:#FFFFFF; --fg:#1F2329; --fg2:#5F6672; --muted:#9AA0A8;
+    --border:#DFE3E8; --hover:#F5F7FA; --item-bg:#FFFFFF; --item-border:#E7EAEE;
+    --accent:#378ADD; --accent-hover:#2F79C4; --shadow:rgba(0,0,0,.18);
+  }
+  :root[data-theme="dark"] {
+    --bg:#202020; --fg:#F0F0F0; --fg2:#B6BCC4; --muted:#8A9099;
+    --border:#3F3F3F; --hover:#2C2C2C; --item-bg:#2C2C2C; --item-border:#3F3F3F;
+    --accent:#4FA3EF; --accent-hover:#3B8FDB; --shadow:rgba(0,0,0,.45);
+  }
+  @media (prefers-color-scheme:dark) {
+    :root:not([data-theme="light"]) {
+      --bg:#202020; --fg:#F0F0F0; --fg2:#B6BCC4; --muted:#8A9099;
+      --border:#3F3F3F; --hover:#2C2C2C; --item-bg:#2C2C2C; --item-border:#3F3F3F;
+      --accent:#4FA3EF; --accent-hover:#3B8FDB; --shadow:rgba(0,0,0,.45);
+    }
+  }
   /* 窗口高度由内容决定（JS 量完调 resize_reminder），这里不再写死 100%，
      否则备注一长，底部的按钮就会被窗口底边裁掉 */
-  html,body { overflow:hidden; font-family:"Segoe UI","Microsoft YaHei",sans-serif; background:#fff; }
+  html,body { overflow:hidden; font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+    background:var(--bg); color:var(--fg); }
   #card {
-    border:1px solid #dfe3e8; border-top:3px solid #378ADD;
+    border:1px solid var(--border); border-top:3px solid var(--accent);
     border-radius:8px; padding:16px 18px; display:flex; flex-direction:column;
-    box-shadow:0 8px 30px rgba(0,0,0,.18); animation:in .25s cubic-bezier(.2,.9,.3,1.15) both;
+    background:var(--bg);
+    box-shadow:0 8px 30px var(--shadow); animation:in .25s cubic-bezier(.2,.9,.3,1.15) both;
   }
   /* 正文区：内容过长时在这里滚动，按钮始终留在窗口底部 */
   #bodyBox { overflow:hidden; }
@@ -21,43 +42,45 @@
      其余区域（尤其完成情况的输入框、按钮）都是 no-drag，按下不会带动窗口。 */
   .hd { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;
         -webkit-app-region:drag; app-region:drag; }
-  .hd .tag { font-size:12px; font-weight:600; color:#378ADD; }
-  .x { border:none; background:transparent; color:#9aa0a8; font-size:20px; line-height:1;
+  .hd .tag { font-size:12px; font-weight:600; color:var(--accent); }
+  .x { border:none; background:transparent; color:var(--muted); font-size:20px; line-height:1;
        cursor:pointer; width:24px; height:24px; border-radius:5px;
        -webkit-app-region:no-drag; app-region:no-drag; }
-  .x:hover { background:#f0f2f5; color:#333; }
-  .title { font-size:18px; font-weight:600; color:#1f2329; margin-bottom:8px;
+  .x:hover { background:var(--hover); color:var(--fg); }
+  .title { font-size:18px; font-weight:600; color:var(--fg); margin-bottom:8px;
            word-break:break-word; overflow-wrap:anywhere; }
-  .meta { font-size:12.5px; color:#5f6672; line-height:1.6;
+  .meta { font-size:12.5px; color:var(--fg2); line-height:1.6;
           word-break:break-word; overflow-wrap:anywhere; }
   .prog { font-size:12px; color:#1D9E75; font-weight:600; margin-top:6px; }
-  .snooze { font-size:12px; color:#9aa0a8; margin-top:4px; }
+  .snooze { font-size:12px; color:var(--muted); margin-top:4px; }
   /* 备注里的长 URL 必须能在窄窗内折行，否则会把 400px 的浮窗撑破、右侧按钮被裁 */
-  .notes { font-size:12.5px; color:#5f6672; margin-top:8px; line-height:1.6;
+  .notes { font-size:12.5px; color:var(--fg2); margin-top:8px; line-height:1.6;
            word-break:break-word; overflow-wrap:anywhere; }
-  .text-link { color:#378ADD; text-decoration:underline; cursor:pointer; }
+  .text-link { color:var(--accent); text-decoration:underline; cursor:pointer; }
   .btns { display:flex; gap:8px; margin-top:12px; }
   /* 所有交互控件都不参与拖窗，避免点按钮/输入时误拖动整个弹窗 */
   button, textarea, input, a { -webkit-app-region:no-drag; app-region:no-drag; }
-  button.b { flex:1; padding:9px 0; border:1px solid #dfe3e8; border-radius:5px;
-             background:#fff; color:#333; font-size:13px; font-family:inherit; cursor:pointer; }
-  button.b:hover { background:#f5f7fa; }
-  button.b.primary { background:#378ADD; border-color:#378ADD; color:#fff; font-weight:600; }
-  button.b.primary:hover { background:#2f79c4; }
+  button.b { flex:1; padding:9px 0; border:1px solid var(--border); border-radius:5px;
+             background:var(--bg); color:var(--fg); font-size:13px; font-family:inherit; cursor:pointer; }
+  button.b:hover { background:var(--hover); }
+  button.b.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button.b.primary:hover { background:var(--accent-hover); }
   .done-box { display:none; margin-top:10px; }
-  .done-box textarea { width:100%; height:56px; resize:none; padding:8px; border:1px solid #dfe3e8;
-                       border-radius:5px; font-size:12.5px; font-family:inherit; }
+  .done-box textarea { width:100%; height:56px; resize:none; padding:8px; border:1px solid var(--border);
+                       border-radius:5px; font-size:12.5px; font-family:inherit;
+                       background:var(--item-bg); color:var(--fg); }
   /* 休眠唤醒 / 免打扰结束后的汇总窗：一条卡片里逐条处理，不连续弹窗 */
   .sum-list { max-height:330px; overflow-y:auto; padding-right:2px; }
-  .sum-item { border:1px solid #e7eaee; border-radius:7px; padding:8px 9px; margin-bottom:7px; }
-  .sum-item .t { font-size:13px; font-weight:600; color:#1f2329; word-break:break-word; }
-  .sum-item .m { font-size:11.5px; color:#8a9099; margin-top:3px; }
+  .sum-item { border:1px solid var(--item-border); background:var(--item-bg);
+              border-radius:7px; padding:8px 9px; margin-bottom:7px; }
+  .sum-item .t { font-size:13px; font-weight:600; color:var(--fg); word-break:break-word; }
+  .sum-item .m { font-size:11.5px; color:var(--muted); margin-top:3px; }
   .sum-item .row { display:flex; gap:6px; margin-top:7px; }
-  button.mini { flex:none; padding:5px 11px; border:1px solid #dfe3e8; border-radius:5px;
-                background:#fff; color:#333; font-size:12px; font-family:inherit; cursor:pointer; }
-  button.mini:hover { background:#f5f7fa; }
-  button.mini.primary { background:#378ADD; border-color:#378ADD; color:#fff; }
-  button.mini.primary:hover { background:#2f79c4; }
+  button.mini { flex:none; padding:5px 11px; border:1px solid var(--border); border-radius:5px;
+                background:var(--bg); color:var(--fg); font-size:12px; font-family:inherit; cursor:pointer; }
+  button.mini:hover { background:var(--hover); }
+  button.mini.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.mini.primary:hover { background:var(--accent-hover); }
   .hidden { display:none !important; }
 </style>
 </head>
@@ -67,7 +90,7 @@
     <span class="tag" id="tag">⏰ 待办提醒</span>
     <button class="x" id="close" title="关闭（1 小时后再提醒）">×</button>
   </div>
-  <div class="title" id="title"></div>
+  <div class="title" id="title" data-i18n-skip></div>
   <div class="meta" id="meta"></div>
   <!-- 只有备注区滚动：标题和时间始终可见 -->
   <div id="bodyBox"><div id="extra"></div></div>
@@ -92,11 +115,26 @@
     </div>
   </div>
 </div>
+<script src="i18n.js"></script>
 <script>
 let data = null;
 let hideTimer = null;
 const CLOSE_MINUTES = 60;        // 关闭 / Esc / 10 秒自动消失：一律 1 小时后再提醒
 const $ = id => document.getElementById(id);
+function isEn() { return !!(window.I18N && I18N.lang() === 'en'); }
+function T(zh, en) { return isEn() ? en : zh; }
+window.setReminderTheme = function (t) {
+  if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+};
+// 恢复数据后后端会调用：清掉当前提醒和自动关闭计时器，避免对已替换的新库误操作
+window.resetReminder = function () {
+  clearTimeout(hideTimer);
+  hideTimer = null;
+  data = null;
+  $('doneBox').style.display = 'none';
+  $('summaryBox').classList.add('hidden');
+};
 function hide() {
   clearTimeout(hideTimer);
   data = null; // 防止同一次提醒被重复推迟 / 重复完成
@@ -205,20 +243,23 @@ function openLink(ev, el) {
 }
 
 function sumTip(it) {
-  if (it.rkind === 'nag') return '每日催办' + (it.nag_count ? ' · 已催办 ' + it.nag_count + ' 次' : '');
-  if (it.rkind === 'start') return '开始时间到了';
-  if (it.rkind === 'due') return '结束时间到了';
-  return '待办提醒';
+  if (it.rkind === 'nag') {
+    return T('每日催办', 'Daily reminder')
+      + (it.nag_count ? T(' · 已催办 ' + it.nag_count + ' 次', ' · reminded ' + it.nag_count + (it.nag_count === 1 ? ' time' : ' times')) : '');
+  }
+  if (it.rkind === 'start') return T('开始时间到了', 'Start time reached');
+  if (it.rkind === 'due') return T('结束时间到了', 'Due time reached');
+  return T('待办提醒', 'To-do reminder');
 }
 function renderSummary() {
   if (!data || data.kind !== 'summary') return;
   $('sumList').innerHTML = (data.items || []).map(function (it, i) {
     return '<div class="sum-item" data-i="' + i + '">'
-      + '<div class="t">' + esc(it.title) + '</div>'
+      + '<div class="t" data-i18n-skip>' + esc(it.title) + '</div>'
       + '<div class="m">' + esc(sumTip(it)) + ' · ' + esc(rangeText(it.start_at, it.due_at)) + '</div>'
       + '<div class="row">'
-      + '<button class="mini" data-act="progress">进行中</button>'
-      + '<button class="mini primary" data-act="done">已完成</button>'
+      + '<button class="mini" data-act="progress">' + esc(T('进行中', 'In progress')) + '</button>'
+      + '<button class="mini primary" data-act="done">' + esc(T('已完成', 'Done')) + '</button>'
       + '</div></div>';
   }).join('');
   autosize();
@@ -227,11 +268,19 @@ function renderSummary() {
 window.showReminder = function (p) {
   data = p;
   clearTimeout(hideTimer);
+  // 主窗口切换主题/语言后，提醒窗在显示前同步过去
+  if (p.theme) window.setReminderTheme(p.theme);
+  if (p.lang && window.I18N && I18N.lang() !== p.lang) {
+    I18N.setLang(p.lang);
+    I18N.apply();
+  }
   // 休眠唤醒 / 免打扰攒下的多条提醒：一张卡片逐条处理
   if (p.kind === 'summary') {
-    $('tag').textContent = '⏰ 提醒汇总';
-    $('title').textContent = '有 ' + p.count + ' 条提醒需要处理';
-    $('meta').textContent = '这些是唤醒或免打扰期间攒下的提醒';
+    $('tag').textContent = T('⏰ 提醒汇总', '⏰ Reminder summary');
+    $('title').textContent = T('有 ' + p.count + ' 条提醒需要处理',
+      'You have ' + p.count + (p.count === 1 ? ' reminder' : ' reminders') + ' to handle');
+    $('meta').textContent = T('这些是唤醒或免打扰期间攒下的提醒',
+      'Reminders collected while asleep or during Do Not Disturb');
     $('extra').innerHTML = '';
     $('progress').classList.add('hidden');
     $('done').classList.add('hidden');
@@ -254,18 +303,31 @@ window.showReminder = function (p) {
   // 关掉等于「今天不再提醒」，由后端推到明天 09:00
   const isNag = p.rkind === 'nag';
   const duePassed = p.due_at && new Date(fmt(p.due_at)) < new Date();
-  const tip = isNag ? (duePassed ? '已逾期，还没开始' : '开始时间已过，还没开始')
-    : (p.rkind === 'start' ? '开始时间到了' : (p.rkind === 'due' ? '结束时间到了' : '待办提醒'));
-  $('tag').textContent = isNag ? '⏰ 待办催办'
-    : (p.rkind === 'start' ? '⏰ 开始提醒' : (p.rkind === 'due' ? '⏰ 结束提醒' : '⏰ 待办提醒'));
+  const tip = isNag
+    ? (duePassed ? T('已逾期，还没开始', 'Overdue and not started')
+                 : T('开始时间已过，还没开始', 'Start time passed and not started'))
+    : (p.rkind === 'start' ? T('开始时间到了', 'Start time reached')
+       : (p.rkind === 'due' ? T('结束时间到了', 'Due time reached')
+          : T('待办提醒', 'To-do reminder')));
+  $('tag').textContent = isNag ? T('⏰ 待办催办', '⏰ To-do follow-up')
+    : (p.rkind === 'start' ? T('⏰ 开始提醒', '⏰ Start reminder')
+       : (p.rkind === 'due' ? T('⏰ 结束提醒', '⏰ End reminder')
+          : T('⏰ 待办提醒', '⏰ To-do reminder')));
   $('title').textContent = p.title || '';
   $('meta').textContent = tip + ' · ' + rangeText(p.start_at, p.due_at);
-  $('close').title = isNag ? '关闭（明天再提醒）' : '关闭（1 小时后再提醒）';
+  $('close').title = isNag ? T('关闭（明天再提醒）', 'Close (remind again tomorrow)')
+                           : T('关闭（1 小时后再提醒）', 'Close (remind again in 1 hour)');
   let extra = '';
-  if (p.in_progress) extra += '<div class="prog">● 进行中</div>';
-  if (p.snooze_count && !isNag) extra += '<div class="snooze">已推迟 ' + p.snooze_count + ' 次</div>';
-  if (isNag && p.nag_count) extra += '<div class="snooze">已催办 ' + p.nag_count + ' 次</div>';
-  if (p.notes) extra += '<div class="notes">' + linkify(p.notes) + '</div>';
+  if (p.in_progress) extra += '<div class="prog">● ' + esc(T('进行中', 'In progress')) + '</div>';
+  if (p.snooze_count && !isNag) {
+    extra += '<div class="snooze">' + esc(T('已推迟 ' + p.snooze_count + ' 次',
+      'Snoozed ' + p.snooze_count + (p.snooze_count === 1 ? ' time' : ' times'))) + '</div>';
+  }
+  if (isNag && p.nag_count) {
+    extra += '<div class="snooze">' + esc(T('已催办 ' + p.nag_count + ' 次',
+      'Reminded ' + p.nag_count + (p.nag_count === 1 ? ' time' : ' times'))) + '</div>';
+  }
+  if (p.notes) extra += '<div class="notes" data-i18n-skip>' + linkify(p.notes) + '</div>';
   $('extra').innerHTML = extra;
   $('bodyBox').scrollTop = 0;   // 备注很长时从第一行开始看，不要停在底部
   $('progress').classList.toggle('hidden', !!p.in_progress);
@@ -369,7 +431,7 @@ $('doneOk').addEventListener('click', async function () {
       new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 2500); })
     ]);
   } catch (e) {
-    err = '完成失败：' + (e && e.message ? e.message : e);
+    err = T('完成失败：', 'Could not complete: ') + (e && e.message ? e.message : e);
   }
   if (err) {
     // 失败就留在浮窗里，按钮恢复可点，用户能重试；不能关窗假装成功
