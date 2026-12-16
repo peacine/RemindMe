@@ -293,6 +293,25 @@
     try { walkNode(root); } finally { applying = false; }
   }
 
+  // 把一个刚插入的节点翻成英文：元素走整棵子树，文本节点单独翻译。
+  // 用户输入区域（data-i18n-skip 及其子树）整棵跳过。
+  function translateNode(node) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      if (node.hasAttribute('data-i18n-skip')) return;
+      if (node.parentElement && node.parentElement.closest && node.parentElement.closest('[data-i18n-skip]')) return;
+      translateTree(node);
+    } else if (node.nodeType === 3) {
+      if (node.parentElement && node.parentElement.closest && node.parentElement.closest('[data-i18n-skip]')) return;
+      var v = node.nodeValue;
+      if (!v || !/\S/.test(v)) return;
+      currentNode = node;
+      var nv = t(v);
+      currentNode = null;
+      if (nv !== v) node.nodeValue = nv;
+    }
+  }
+
   function observe() {
     if (!global.MutationObserver) return;
     var mo = new MutationObserver(function (records) {
@@ -302,11 +321,12 @@
         if (r.type === 'attributes') {
           var el = r.target;
           if (el && el.nodeType === 1 && !el.hasAttribute('data-i18n-skip')) translateAttrs(el);
-        } else if (r.type === 'childList' || r.type === 'characterData') {
-          var node = r.type === 'characterData' ? r.target : r.addedNodes[0];
-          if (!node) continue;
-          var root = node.nodeType === 1 ? node : node.parentElement;
-          if (root && !root.closest('[data-i18n-skip]')) translateTree(root);
+        } else if (r.type === 'childList') {
+          // innerHTML 一次插入多个节点（待办卡片、归档树等）时 addedNodes 会有多个，
+          // 必须每个都翻，只处理第一个会导致除首张卡片外全是中文
+          for (var j = 0; j < r.addedNodes.length; j++) translateNode(r.addedNodes[j]);
+        } else if (r.type === 'characterData') {
+          translateNode(r.target);
         }
       }
     });
