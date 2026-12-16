@@ -177,7 +177,6 @@
     '确定要把「': 'Restore "', '」恢复为待办吗？恢复后它会回到待办列表，并按原时间重新安排提醒。': '" as a to-do? It will return to the list with reminders rescheduled.',
     '确定要彻底删除选中的 ': 'Permanently delete the selected ',
     '条归档记录吗？此操作不可撤销。': ' archived items? This cannot be undone.',
-    '中文': 'Chinese',
     '已保存': 'Saved', '未设置': 'Not set', '恢复': 'Restore',
     '删除选中': 'Delete selected',
     '完成失败': 'Could not complete', '完成失败：': 'Could not complete: ',

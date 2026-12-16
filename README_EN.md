@@ -67,11 +67,11 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 - If the new version fails to start, the updater automatically restores the old one and restarts; you can also click "Roll back" at any time (the exe directory keeps the last 5 `.bak_` copies).
 - Downloads try the GitHub direct link first, then fall back to the GitHub API asset channel; if the network is unavailable, an error is shown and local use continues normally.
 - Check results are cached in memory for 3 minutes and persisted to disk. On GitHub rate limiting (403 / 429), a missing repository, or a network failure, the last successful result is returned with a "last checked result" note instead of a vague "network failure". A cache from a different app version is discarded.
-- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag must match it (currently `v0.1.3`) for the update check to recognize a new version.
+- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag must match it (currently `v0.1.4`) for the update check to recognize a new version.
 
 ### Interface
 
-- Fluent-style design, light/dark themes follow Windows automatically, with a uniform 10px corner radius. Simplified Chinese / English switching is supported, and switching languages in Settings keeps you on the current page instead of jumping back to To-dos. In English mode, dynamically rendered status badges on to-do cards (In progress / Overdue, etc.), the archive tree, calendar, and detail dialogs are all translated, while user-entered titles and notes stay as typed.
+- Fluent-style design, light/dark themes follow Windows automatically, with a uniform 10px corner radius. Simplified Chinese / English switching is supported, and switching languages in Settings keeps you on the current page instead of jumping back to To-dos; the language options always keep their native names (中文 / English), so "中文" is not turned into "Chinese" in English mode. In English mode, dynamically rendered status badges on to-do cards (In progress / Overdue, etc.), the archive tree, calendar, and detail dialogs are all translated, while user-entered titles and notes stay as typed.
 - **Custom title bar** fixed at 36px, using the same icon as the exe, with identical height in normal and maximized states.
 - **Collapsible sidebar (67px icon rail)**: the blue selected background is drawn by a single pseudo-element that shrinks on the same animation curve as the sidebar, so the transition is continuous with no color jump. When collapsed, the icon is centered in a 43px rounded block and the unread badge moves to the icon's top-right corner.
 - **Opens at 3/4 of the screen work area, centered**; resize from **all four corners and all four edges**, with a minimum of 2/3 of the work area. Edges you are not dragging stay put.
@@ -86,7 +86,7 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 | Section | Item | Description |
 | --- | --- | --- |
 | General | Run at startup | Start silently in the tray after Windows login |
-| | Language | Simplified Chinese / English; switching stays on the current page |
+| | Language | Simplified Chinese / English; switching stays on the current page; options always use each language's native name (中文 / English) |
 | | On window close | Minimize to tray / Exit |
 | | Reminder stay | Auto-dismiss after 10 seconds / Stay on top until closed |
 | | Do-not-disturb period | Toggle + start/end times, supports crossing midnight; reminders are held and merged when it ends |
