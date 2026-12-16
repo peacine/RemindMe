@@ -1,6 +1,6 @@
 # RemindMe
 
-简体中文 · [English](README_EN.md)
+[简体中文](README.md) · English
 
 A lightweight Windows to-do and reminder tool. A single-file, portable exe — just double-click to run. No Python / .NET SDK / Visual Studio required.
 
