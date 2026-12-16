@@ -2,9 +2,8 @@
 __pycache__/
 *.py[cod]
 
-# 打包产物（本地保留，不上传；交付 exe 除外）
-dist/*
-!dist/RemindMe.exe
+# 打包产物（本地保留，不上传；新版 exe 发布到 GitHub Releases）
+dist/
 dist_new/
 build_*/
 *.bak_*

@@ -8,7 +8,7 @@
 
 ## 快速开始
 
-1. 双击 `dist\RemindMe.exe`；
+1. 从 [GitHub Releases](https://github.com/peacine/RemindMe/releases/latest) 下载最新版 `RemindMe.exe` 并双击运行（本地打包则运行 `dist\RemindMe.exe`）；
 2. 首次运行会在 `%LOCALAPPDATA%\RemindMe\` 建立数据库，之后所有改动即时落盘；
 3. 关闭主窗口默认最小化到托盘，提醒继续工作；托盘图标单击唤起窗口，右键菜单可「新建待办 / 显示主窗口 / 退出」。
 
@@ -103,8 +103,6 @@
 
 ```
 RemindMe/
-├── dist/
-│   └── RemindMe.exe          # 交付物：单文件可执行程序
 ├── pyapp/
 │   ├── remindme_web.py       # 后端：SQLite / 提醒引擎 / 托盘 / 备份 / 导出 / 更新 / JS API
 │   ├── version.py            # 版本号唯一来源（界面与 exe 属性共用）
@@ -122,6 +120,8 @@ RemindMe/
 ├── README.md                 # 中文说明
 └── README_EN.md              # 英文说明
 ```
+
+> `dist/` 为本地打包输出目录（已加入 `.gitignore`，不纳入仓库）；每个新版 exe 通过 [GitHub Releases](https://github.com/peacine/RemindMe/releases/latest) 发布。
 
 ## 从源码运行
 

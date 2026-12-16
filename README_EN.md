@@ -8,7 +8,7 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 
 ## Quick start
 
-1. Double-click `dist\RemindMe.exe`.
+1. Download the latest `RemindMe.exe` from [GitHub Releases](https://github.com/peacine/RemindMe/releases/latest) and double-click it (or run `dist\RemindMe.exe` after building locally).
 2. On first run the database is created under `%LOCALAPPDATA%\RemindMe\`; every change is saved to disk immediately afterwards.
 3. Closing the main window minimizes it to the tray by default, and reminders keep working. Left-click the tray icon to bring the window back; the right-click menu offers "New to-do / Show main window / Exit".
 
@@ -103,8 +103,6 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 
 ```
 RemindMe/
-├── dist/
-│   └── RemindMe.exe          # Deliverable: single-file executable
 ├── pyapp/
 │   ├── remindme_web.py       # Backend: SQLite / reminder engine / tray / backup / export / update / JS API
 │   ├── version.py            # Single source of truth for the version (UI and exe properties)
@@ -122,6 +120,8 @@ RemindMe/
 ├── README.md                 # Chinese documentation
 └── README_EN.md              # English documentation
 ```
+
+> `dist/` is the local build output directory (ignored by `.gitignore`, not tracked in the repository); each new exe is published through [GitHub Releases](https://github.com/peacine/RemindMe/releases/latest).
 
 ## Run from source
 
