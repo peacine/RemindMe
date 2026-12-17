@@ -230,16 +230,16 @@ body.is-max .rs-handle { display:none; }
   transition:background .15s, border-color .15s, box-shadow .2s;
   animation: fadeIn .25s ease both;
 }
-/* 状态色边框：整圈 1px 淡状态色，左侧 1px 同一状态的实色（靠颜色而非粗细区分）。
+/* 状态色边框：整圈四边都是 1px 同一状态实色，四边粗细与颜色完全一致（不再单独加深左侧）。
    --glow 是状态主色，--ga / --gb 是两层光的强度（近处柔光 / 远处晕染），hover 时统一取用。 */
 .card.overdue     { --glow:#E24B4A; --gr:rgba(226,75,74,.50);  --ga:rgba(226,75,74,.20);  --gb:rgba(226,75,74,.07);
-                    border-color:rgba(226,75,74,.45);  border-left:1px solid #E24B4A; }
+                    border-color:#E24B4A; }
 .card.due-today   { --glow:#EF9F27; --gr:rgba(239,159,39,.52); --ga:rgba(239,159,39,.22); --gb:rgba(239,159,39,.08);
-                    border-color:rgba(239,159,39,.45); border-left:1px solid #EF9F27; }
+                    border-color:#EF9F27; }
 .card.in-progress { --glow:#1D9E75; --gr:rgba(29,158,117,.50); --ga:rgba(29,158,117,.20); --gb:rgba(29,158,117,.07);
-                    border-color:rgba(29,158,117,.45); border-left:1px solid #1D9E75; }
+                    border-color:#1D9E75; }
 .card.not-started { --glow:#0067C0; --gr:rgba(0,103,192,.48);  --ga:rgba(0,103,192,.19);  --gb:rgba(0,103,192,.07);
-                    border-color:rgba(0,103,192,.45);  border-left:1px solid #0067C0; }
+                    border-color:#0067C0; }
 /* hover：状态色柔光三层叠加 —— 1px 同色描边收紧轮廓，紧贴卡片一层柔光 + 一层极淡外晕（半径刻意做小，
    只在卡片边缘周围 10~18px 内发光，不往列表缝隙里扩散）。
    z-index 抬到相邻卡片之上，否则向下扩散的那半个光晕会被下一张卡片的白色底盖掉一条。 */

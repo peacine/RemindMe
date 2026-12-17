@@ -26,7 +26,7 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
   - **Orange · Due today**: ends today but not started yet, as a nudge;
   - **Green · In progress**: you clicked "In progress", or the start time has arrived;
   - **Blue · Not started**: start time is still in the future.
-- **Card outlines**: 1px faint status-colored border on three sides plus a solid 1px left edge, distinguished by color rather than thickness. On hover the whole outline deepens and emits a soft **glow that follows the status color** (tight 1px outline + near glow + a very faint outer halo, with a small radius so the light hugs the card edge).
+- **Card outlines**: all four sides share the same solid 1px status-colored border with identical thickness and color on every edge (no single side is emphasized). On hover the whole outline deepens and emits a soft **glow that follows the status color** (tight 1px outline + near glow + a very faint outer halo, with a small radius so the light hugs the card edge).
 - **Drag to reorder**; double-click for a read-only detail view.
 
 ### Reminders
@@ -62,12 +62,12 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 
 ### App update
 
-- In Settings, "App update → Check for updates" reads the latest GitHub Releases version and compares it with the built-in version; "Download and install" appears only when a newer version exists.
+- In Settings, "App update → Check for updates" reads the latest version and compares it with the built-in version; "Download and install" appears only when a newer version exists. The check first reads the static manifest `update.json` on jsDelivr (`https://cdn.jsdelivr.net/gh/peacine/RemindMe@master/update.json`), which does not consume the anonymous GitHub API quota and avoids 403 rate limiting from shared proxy exits; if the manifest times out or is malformed, it automatically falls back to the GitHub Releases API.
 - The downloaded exe is verified by file size, PE header, and the SHA-256 provided by the GitHub asset. Replacement is performed by a separate updater after this app exits, followed by an automatic restart; to-do data is unaffected. The updater's status file distinguishes in-progress from final states, so the new version waits until the update actually finishes (success / failure) before reporting the result instead of showing it one launch cycle late.
 - If the new version fails to start, the updater automatically restores the old one and restarts; you can also click "Roll back" at any time (the exe directory keeps the last 5 `.bak_` copies).
 - Downloads try the GitHub direct link first, then fall back to the GitHub API asset channel; if the network is unavailable, an error is shown and local use continues normally.
 - Check results are cached in memory for 3 minutes and persisted to disk. On GitHub rate limiting (403 / 429), a missing repository, or a network failure, the last successful result is returned with a "last checked result" note instead of a vague "network failure". A cache from a different app version is discarded.
-- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag must match it (currently `v0.1.4`) for the update check to recognize a new version.
+- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag and the repository's root `update.json` must match it (currently `v0.1.4`) for the update check to recognize a new version. After each release, update `update.json` and purge jsDelivr's cache.
 
 ### Interface
 
@@ -117,6 +117,7 @@ RemindMe/
 ├── tools/build_patched.py    # PyInstaller entry with a Python 3.10rc2 compatibility patch
 ├── docs/                     # Early design documents (requirements, UI, database, packaging)
 ├── TODO.md                   # Iteration notes and requirements
+├── update.json               # Static update-check manifest (read from jsDelivr first, GitHub API fallback)
 ├── README.md                 # Chinese documentation
 └── README_EN.md              # English documentation
 ```

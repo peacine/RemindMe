@@ -81,6 +81,12 @@ UPDATE_REPO = "peacine/RemindMe"
 UPDATE_API = os.environ.get(
     "REMINDME_UPDATE_API",
     "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO)
+# 检查新版优先走 jsDelivr 上的静态清单：GitHub 匿名 API 每小时仅 60 次/出口 IP，
+# 代理共享出口很容易 403 限流；静态清单不占配额，国内直连也稳定。
+# 清单由发布流程随版本一起提交到仓库根目录 update.json，并在发布后通知 jsDelivr 刷新缓存。
+UPDATE_MANIFEST_URL = os.environ.get(
+    "REMINDME_UPDATE_MANIFEST_URL",
+    "https://cdn.jsdelivr.net/gh/%s@master/update.json" % UPDATE_REPO)
 UPDATE_ASSET = "RemindMe.exe"
 UPDATE_DIR = os.path.join(app_dir(), "updates")
 UPDATE_STATUS = os.path.join(app_dir(), "update_status.json")
@@ -454,6 +460,56 @@ def _release_json():
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
+def _manifest_json():
+    req = urllib.request.Request(UPDATE_MANIFEST_URL, headers={
+        "User-Agent": UPDATE_UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _build_update_result(info, tag, ver, url, asset_url, size, sha256, notes):
+    latest = ".".join(str(v) for v in ver)
+    return {
+        "ok": True,
+        "current": APP_VERSION,
+        "latest": latest,
+        "available": _ver_newer(latest, APP_VERSION),
+        "tag": tag,
+        "url": url,
+        "asset_url": asset_url,
+        "size": size,
+        "sha256": sha256,
+        "notes": notes,
+        "has_backup": info["has_backup"],
+    }
+
+
+def _check_update_manifest(info):
+    """读 jsDelivr 静态清单；清单缺失/超时/格式不对时返回 None 交给 GitHub API 兜底。"""
+    try:
+        data = _manifest_json()
+        if not isinstance(data, dict):
+            raise ValueError("bad manifest")
+        tag = str(data.get("tag") or "").strip()
+        ver = _ver_tuple(data.get("version") or tag)
+        if not ver:
+            raise ValueError("bad version")
+        if not tag:
+            tag = "v" + ".".join(str(v) for v in ver)
+        url = str(data.get("url") or "").strip()
+        if not url:
+            url = "https://github.com/%s/releases/download/%s/%s" % (UPDATE_REPO, tag, UPDATE_ASSET)
+        size = int(data.get("size") or 0)
+        sha = str(data.get("sha256") or "").strip().lower()
+        notes = str(data.get("notes") or "").strip()[:600]
+        return _build_update_result(
+            info, tag, ver, url, str(data.get("asset_url") or "").strip(),
+            size, sha, notes)
+    except Exception as e:
+        _log("清单检查更新失败（%s）：%s" % (UPDATE_MANIFEST_URL, e))
+        return None
+
+
 def _load_update_cache():
     """读取上次成功的检查结果；结构异常一律当作无缓存。"""
     try:
@@ -502,6 +558,13 @@ def check_update():
     cached = _UPDATE_CHECK_CACHE["data"]
     if cached and now - _UPDATE_CHECK_CACHE["ts"] < _UPDATE_CHECK_TTL:
         return dict(cached, has_backup=info["has_backup"], backup=info["backup"])
+    # 优先读 jsDelivr 静态清单（不消耗 GitHub API 配额，避开 403 限流）；
+    # 清单不可用时再回退到 GitHub Releases API。
+    result = _check_update_manifest(info)
+    if result is not None:
+        _UPDATE_CHECK_CACHE.update(ts=time.time(), data=result)
+        _save_update_cache(result)
+        return dict(result, has_backup=info["has_backup"], backup=info["backup"])
     try:
         data = _release_json()
     except urllib.error.HTTPError as e:
@@ -548,22 +611,9 @@ def check_update():
         return {"ok": False, "error": update_msg("no_asset")}
     digest = str(asset.get("digest") or "")
     sha = digest.split(":", 1)[1] if digest.lower().startswith("sha256:") else ""
-    latest = ".".join(str(v) for v in ver)
-    result = {
-        "ok": True,
-        "current": APP_VERSION,
-        "latest": latest,
-        "available": _ver_newer(latest, APP_VERSION),
-        "tag": tag,
-        "url": asset["browser_download_url"],
-        # API 资源地址作为备用通道：部分网络会拦 github.com 的重定向下载，
-        # 但允许 api.github.com 的 application/octet-stream 响应
-        "asset_url": asset.get("url") or "",
-        "size": int(asset.get("size") or 0),
-        "sha256": sha,
-        "notes": str(data.get("body") or "").strip()[:600],
-        "has_backup": info["has_backup"],
-    }
+    result = _build_update_result(
+        info, tag, ver, asset["browser_download_url"], asset.get("url") or "",
+        int(asset.get("size") or 0), sha, str(data.get("body") or "").strip()[:600])
     _UPDATE_CHECK_CACHE.update(ts=time.time(), data=result)
     _save_update_cache(result)
     return result

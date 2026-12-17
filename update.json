@@ -1,0 +1,9 @@
+{
+  "version": "0.1.4",
+  "tag": "v0.1.4",
+  "url": "https://github.com/peacine/RemindMe/releases/download/v0.1.4/RemindMe.exe",
+  "asset_url": "https://api.github.com/repos/peacine/RemindMe/releases/assets/891047413",
+  "size": 16050724,
+  "sha256": "6cec6ccc88e6ea9cfb4ae2ac9b61478b25aec7163908a38b58510c6804c5ba8c",
+  "notes": "## v0.1.4 修复内容\n\n- 复修语言下拉选项：切换到英文后，语言选择里的「中文」选项不再被翻成 \"Chinese\"，固定用各自母语显示（中文 / English）。\n- 版本号同步更新至 v0.1.4。"
+}
