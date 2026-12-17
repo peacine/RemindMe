@@ -2311,6 +2311,62 @@ class Api:
         except Exception as e:
             _log("关闭窗口失败: %s" % e)
 
+    def _remind_hwnd(self):
+        try:
+            if not self._app.remind_win:
+                return None
+            return int(self._app.remind_win.native.Handle.ToInt64())
+        except Exception:
+            try:
+                u = ctypes.windll.user32
+                u.FindWindowW.restype = ctypes.c_void_p
+                return u.FindWindowW(None, "待办提醒")
+            except Exception:
+                return None
+
+    def remind_start_drag(self):
+        """按住提醒浮窗顶部拖动：无边框小窗没有系统标题栏，WebView2 也不支持
+        -webkit-app-region:drag，这里由后台线程按顶点偏移用 SetWindowPos 平移窗口。
+        只移动不改大小，窗口左上角锚点（resize_reminder 的 NORTH|WEST）保持不变。"""
+        try:
+            hwnd = self._remind_hwnd()
+            if not hwnd:
+                return False
+            if _REMIND_DRAG_STATE.get("active"):
+                return True
+            _REMIND_DRAG_STATE["active"] = True
+            threading.Thread(target=self._remind_drag_loop, args=(hwnd,),
+                             name="remind-drag", daemon=True).start()
+            return True
+        except Exception as e:
+            _REMIND_DRAG_STATE["active"] = False
+            _log(f"提醒窗拖动启动失败: {e}")
+            return False
+
+    def _remind_drag_loop(self, hwnd):
+        u = ctypes.windll.user32
+        h = ctypes.c_void_p(hwnd)
+        pt = ctypes.wintypes.POINT()
+        try:
+            u.GetCursorPos(ctypes.byref(pt))
+            sx, sy = pt.x, pt.y
+            r = _win_rect(hwnd)
+            # 记下按下点在窗口里的偏移，拖动时保持这个偏移，窗口才跟手不会跳
+            grab_x, grab_y = sx - r[0], sy - r[1]
+            while self._app.running:
+                if not (u.GetAsyncKeyState(0x01) & 0x8000):
+                    break
+                if not u.IsWindow(hwnd) or not u.IsWindowVisible(h):
+                    break
+                u.GetCursorPos(ctypes.byref(pt))
+                u.SetWindowPos(h, None, pt.x - grab_x, pt.y - grab_y, 0, 0,
+                               0x0001 | 0x0004 | 0x0010)  # NOSIZE | NOZORDER | NOACTIVATE
+                time.sleep(0.012)
+        except Exception as e:
+            _log(f"拖动提醒窗失败: {e}")
+        finally:
+            _REMIND_DRAG_STATE["active"] = False
+
     def hide_reminder(self):
         """隐藏桌面提醒浮窗（提醒页内按钮调用），随后显示排队中的下一条。"""
         _log("隐藏提醒窗（来自提醒页）")
@@ -3874,6 +3930,8 @@ def fit_maximized_window(window):
 _WORK_AREA_WATCHING = False
 # 标题栏拖动是否正在进行（拖动中后台工作区监听要让路，不能去摆正窗口）
 _DRAG_STATE = {"active": False}
+# 提醒浮窗的顶部拖动状态（和主窗口拖动各管各的，互不影响）
+_REMIND_DRAG_STATE = {"active": False}
 # 四角缩放是否正在进行（和拖动一样是独占的鼠标操作）
 _RESIZE_STATE = {"active": False}
 # 窗口最小尺寸（逻辑像素，与 create_window 的 min_size 一致）。

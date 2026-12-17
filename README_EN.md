@@ -68,7 +68,7 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 - If the new version fails to start, the updater automatically restores the old one and restarts; you can also click "Roll back" at any time (the exe directory keeps the last 5 `.bak_` copies).
 - Downloads try the GitHub direct link first, then fall back to the GitHub API asset channel; if the network is unavailable, an error is shown and local use continues normally.
 - Check results are cached in memory for 3 minutes and persisted to disk. On GitHub rate limiting (403 / 429), a missing repository, or a network failure, the last successful result is returned with a "last checked result" note instead of a vague "network failure". A cache from a different app version is discarded.
-- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag and the repository's root `update.json` must match it (currently `v0.1.5`) for the update check to recognize a new version. After each release, update `update.json` and purge jsDelivr's cache.
+- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag and the repository's root `update.json` must match it (currently `v0.1.6`) for the update check to recognize a new version. After each release, update `update.json` and purge jsDelivr's cache.
 
 ### Interface
 
