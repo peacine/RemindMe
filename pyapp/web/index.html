@@ -118,9 +118,9 @@ body.is-max .rs-handle { display:none; }
 }
 .nav.collapsed { width:67px; }
 .nav-item {
-  display:flex; align-items:center; gap:14px; padding:11px 14px;
+  display:flex; align-items:center; gap:14px; padding:11px 14px 11px 12.5px;
   border-radius:var(--radius); cursor:pointer; font-size:14px; color:var(--text2);
-  transition: color .15s, padding-left .22s cubic-bezier(.4,0,.2,1); -webkit-app-region:no-drag;
+  transition: color .15s; -webkit-app-region:no-drag;
   white-space:nowrap; position:relative;
 }
 /* 蓝底/悬停底统一走伪元素：展开时铺满整项，收起时收缩到图标区 43px。
@@ -145,9 +145,10 @@ body.is-max .rs-handle { display:none; }
 .nav-item.active .badge { background:rgba(255,255,255,.25); }
 .nav-spacer { flex:1; }
 /* 收起态：菜单项保持原尺寸 172px，只由侧栏裁切，图标相对侧栏位置不动。
-   蓝底伪元素宽度收到 43px，正好落在可见内容区；徽标从右端挪到图标右上角，
-   数字以 font-size:0 淡出，DOM 不改动。 */
-.nav.collapsed .nav-item { width:172px; padding-left:12.5px; }
+   展开/收起都沿用 12.5px 左内边距（不做过渡），图标中心始终在 33.5px，切换时
+   图标不会左右挪动。蓝底伪元素宽度收到 43px，正好落在可见内容区；徽标从右端
+   挪到图标右上角，数字以 font-size:0 淡出，DOM 不改动。 */
+.nav.collapsed .nav-item { width:172px; }
 .nav.collapsed .nav-item::before { width:43px; }
 .nav-item .lbl { transition: opacity .16s; }
 .nav.collapsed .nav-item .lbl { opacity:0; }
