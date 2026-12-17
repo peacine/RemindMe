@@ -123,6 +123,30 @@ const CLOSE_MINUTES = 60;        // 关闭 / Esc / 10 秒自动消失：一律 1
 const $ = id => document.getElementById(id);
 function isEn() { return !!(window.I18N && I18N.lang() === 'en'); }
 function T(zh, en) { return isEn() ? en : zh; }
+// 提醒窗此前只靠 i18n.js 的单向 DOM 翻译（中文→英文），切回中文或语言状态和
+// 主窗口不同步时，按钮会停在旧语言，而 T() 动态文案却按新语言渲染，出现中英混杂。
+// 每次显示前都按目标语言把静态控件显式重写一遍，两个方向都能还原。
+function applyReminderLang(lang) {
+  var en = lang === 'en';
+  if (window.I18N) I18N.setLang(en ? 'en' : 'zh');
+  document.documentElement.lang = en ? 'en' : 'zh-CN';
+  document.title = en ? 'To-do reminder' : '待办提醒';
+  var texts = {
+    progress: ['进行中', 'In progress'],
+    done: ['已完成', 'Done'],
+    doneCancel: ['取消', 'Cancel'],
+    doneOk: ['确认完成', 'Done'],
+    sumOpen: ['打开主界面', 'Open main window'],
+    sumClose: ['稍后处理', 'Later']
+  };
+  Object.keys(texts).forEach(function (id) {
+    var el = $(id);
+    if (el) el.textContent = texts[id][en ? 1 : 0];
+  });
+  var notes = $('notes');
+  if (notes) notes.placeholder = en ? 'Completion note (optional, for later review)'
+                                   : '完成情况（可选，便于日后回顾）';
+}
 window.setReminderTheme = function (t) {
   if (t === 'dark' || t === 'light') document.documentElement.dataset.theme = t;
   else delete document.documentElement.dataset.theme;
@@ -268,12 +292,12 @@ function renderSummary() {
 window.showReminder = function (p) {
   data = p;
   clearTimeout(hideTimer);
-  // 主窗口切换主题/语言后，提醒窗在显示前同步过去
+  // 主窗口切换主题/语言后，提醒窗在显示前同步过去；静态控件每次都按目标语言重写，
+  // 避免旧翻译残留导致按钮和动态文案语言不一致
   if (p.theme) window.setReminderTheme(p.theme);
-  if (p.lang && window.I18N && I18N.lang() !== p.lang) {
-    I18N.setLang(p.lang);
-    I18N.apply();
-  }
+  applyReminderLang(p.lang === 'en' || p.lang === 'zh'
+    ? p.lang
+    : (window.I18N && I18N.lang() === 'en' ? 'en' : 'zh'));
   // 休眠唤醒 / 免打扰攒下的多条提醒：一张卡片逐条处理
   if (p.kind === 'summary') {
     $('tag').textContent = T('⏰ 提醒汇总', '⏰ Reminder summary');
