@@ -1,9 +1,9 @@
 {
-  "version": "0.1.4",
-  "tag": "v0.1.4",
-  "url": "https://github.com/peacine/RemindMe/releases/download/v0.1.4/RemindMe.exe",
-  "asset_url": "https://api.github.com/repos/peacine/RemindMe/releases/assets/891047413",
-  "size": 16050724,
-  "sha256": "6cec6ccc88e6ea9cfb4ae2ac9b61478b25aec7163908a38b58510c6804c5ba8c",
-  "notes": "## v0.1.4 修复内容\n\n- 复修语言下拉选项：切换到英文后，语言选择里的「中文」选项不再被翻成 \"Chinese\"，固定用各自母语显示（中文 / English）。\n- 版本号同步更新至 v0.1.4。"
+  "version": "0.1.5",
+  "tag": "v0.1.5",
+  "url": "https://github.com/peacine/RemindMe/releases/download/v0.1.5/RemindMe.exe",
+  "asset_url": "https://api.github.com/repos/peacine/RemindMe/releases/assets/896081414",
+  "size": 16052522,
+  "sha256": "28a2c9b1479a8787d2186753550f832a9e08e0d0011ede845afb7f3a507ba240",
+  "notes": "## v0.1.5 更新内容\n\n- 修复提醒窗：「已完成」确认完成后弹窗会稳定关闭，不再闪回初始状态、也不需要再点一次；完成备注不再自动带入上一条的内容。\n- 填写完成情况时收起上方「进行中 / 已完成」按钮行，只保留「取消 / 确认完成」，避免英文界面两个按钮都叫 Done 时误点。\n- 修复提醒窗切换语言后按钮/标题与动态文案中英混杂：每次弹出都按当前语言重写标题、标签、按钮与输入框提示。\n- 侧栏展开 / 收起时导航图标位置保持不动。\n- 待办卡片四边边框统一为同色同粗细。\n- 检查更新优先读取 jsDelivr 静态清单 update.json（不占 GitHub API 配额），失败自动回退 GitHub Releases API。"
 }
