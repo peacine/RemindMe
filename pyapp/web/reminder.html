@@ -103,7 +103,7 @@
     </div>
   </div>
   <!-- 不再提供「推迟几分钟」：关掉就等于 1 小时后再提醒，只用这两个动作处理 -->
-  <div class="btns">
+  <div class="btns" id="mainBtns">
     <button class="b" id="progress">进行中</button>
     <button class="b primary" id="done">已完成</button>
   </div>
@@ -156,14 +156,17 @@ window.resetReminder = function () {
   clearTimeout(hideTimer);
   hideTimer = null;
   data = null;
+  $('notes').value = '';
   $('doneBox').style.display = 'none';
   $('summaryBox').classList.add('hidden');
+  $('mainBtns').classList.remove('hidden');
 };
 function hide() {
   clearTimeout(hideTimer);
   data = null; // 防止同一次提醒被重复推迟 / 重复完成
+  $('doneBox').style.display = 'none';
+  $('mainBtns').classList.remove('hidden');
   if (window.pywebview && pywebview.api) {
-    $('doneBox').style.display = 'none';
     pywebview.api.hide_reminder();
   }
 }
@@ -292,6 +295,12 @@ function renderSummary() {
 window.showReminder = function (p) {
   data = p;
   clearTimeout(hideTimer);
+  // 新提醒：清掉上一条填过的完成情况和高度缓存。textarea 的 value 不会随窗口隐藏
+  // 自动清空，不重置会把上一次的完成备注直接带进新弹窗；lastSentH 归零保证新内容
+  // 一定重新回调 resize_reminder，不会因高度恰好相同而被后端当成旧窗口。
+  $('notes').value = '';
+  $('doneBox').style.display = 'none';
+  lastSentH = 0;
   // 主窗口切换主题/语言后，提醒窗在显示前同步过去；静态控件每次都按目标语言重写，
   // 避免旧翻译残留导致按钮和动态文案语言不一致
   if (p.theme) window.setReminderTheme(p.theme);
@@ -306,9 +315,9 @@ window.showReminder = function (p) {
     $('meta').textContent = T('这些是唤醒或免打扰期间攒下的提醒',
       'Reminders collected while asleep or during Do Not Disturb');
     $('extra').innerHTML = '';
+    $('mainBtns').classList.add('hidden');
     $('progress').classList.add('hidden');
     $('done').classList.add('hidden');
-    $('doneBox').style.display = 'none';
     $('summaryBox').classList.remove('hidden');
     renderSummary();
     if (window.pywebview && pywebview.api) {
@@ -322,6 +331,7 @@ window.showReminder = function (p) {
     return;
   }
   $('summaryBox').classList.add('hidden');
+  $('mainBtns').classList.remove('hidden');
   $('done').classList.remove('hidden');
   // 每日催办：开始日期早已过去但一直没点「开始中」，只给「进行中 / 已完成」，
   // 关掉等于「今天不再提醒」，由后端推到明天 09:00
@@ -391,15 +401,20 @@ $('progress').addEventListener('click', async function () {
     hide(); // 关窗并释放占位，继续显示下一条
   }
 });
+// 进入完成情况输入态：把上方的「进行中 / 已完成」那一排藏起来，只留下方的
+// 「取消 / 确认完成」，避免英文界面里两个按钮都叫 Done 时重复点击错按钮
 $('done').addEventListener('click', function () {
+  $('mainBtns').classList.add('hidden');
   $('doneBox').style.display = 'block';
   autosize();
 });
-$('doneCancel').addEventListener('click', function () {
+function closeDoneBox() {
   $('doneBox').style.display = 'none';
   if (data) data._completing = null;
+  if (!data || data.kind !== 'summary') $('mainBtns').classList.remove('hidden');
   autosize();
-});
+}
+$('doneCancel').addEventListener('click', closeDoneBox);
 // 汇总窗逐条处理：进行中直接改状态；已完成复用下方的完成情况输入框
 $('sumList').addEventListener('click', async function (e) {
   const btn = e.target.closest && e.target.closest('button[data-act]');
@@ -436,7 +451,9 @@ $('sumOpen').addEventListener('click', function () {
 });
 $('sumClose').addEventListener('click', function () { closeWithDefer(); });
 $('doneOk').addEventListener('click', async function () {
-  if (!data) return;
+  // 已经没有待处理提醒（例如窗口被并发重新显示后停在旧内容上）时，
+  // 再点确认直接把窗口关掉，避免按钮看起来没反应
+  if (!data) { hide(); return; }
   const btn = $('doneOk');
   if (btn.disabled) return;                 // 连点只算一次，避免重复完成
   btn.disabled = true;
@@ -478,7 +495,7 @@ $('doneOk').addEventListener('click', async function () {
 
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape') {
-    if ($('doneBox').style.display === 'block') $('doneBox').style.display = 'none';
+    if ($('doneBox').style.display === 'block') closeDoneBox();
     else $('close').click(); // Esc 等同点右上角关闭：1 小时后再提醒
   }
 });

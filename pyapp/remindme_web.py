@@ -2315,9 +2315,13 @@ class Api:
         """隐藏桌面提醒浮窗（提醒页内按钮调用），随后显示排队中的下一条。"""
         _log("隐藏提醒窗（来自提醒页）")
         try:
-            if self._app.remind_win:
-                self._app.remind_win.hide()
-            self._app._reminder_visible = False
+            with self._app._reminder_win_lock:
+                # 先清标记再隐藏：并发的 resize_reminder 拿到锁时已经知道窗口该藏起来，
+                # 不会再把窗口重新显示出来；同时清掉兜底显示标记，防止 0.5 秒后又被显示
+                self._app._reminder_visible = False
+                self._app._pending_show = False
+                if self._app.remind_win:
+                    self._app.remind_win.hide()
         except Exception as e:
             _log("隐藏提醒窗失败: %s" % e)
         try:
@@ -2335,18 +2339,19 @@ class Api:
             if self._app.remind_win:
                 from webview.window import FixPoint
                 h = max(160, min(int(height), 1400))
-                self._app.remind_win.resize(400, h, FixPoint.NORTH | FixPoint.WEST)
-                # 新提醒：高度调好后马上显示（页面来不及回调时由兜底定时器显示）
-                if getattr(self._app, "_pending_show", False):
-                    self._app._pending_show = False
-                    self._app.remind_win.show()
-                    self._app._reminder_visible = True
-                elif not getattr(self._app, "_reminder_visible", False):
-                    # 坑：pywebview 的 resize() 内部用的是 SetWindowPos(..., SWP_SHOWWINDOW)，
-                    # 会把刚隐藏的窗口重新显示出来。填完成情况→确认完成后页面会收缩高度，
-                    # 这次「量高」发生在隐藏之后，窗口就又被顶出来，看起来像「按了没反应」。
-                    # 所以窗口本来就该是隐藏状态时，量完高再藏回去。
-                    self._app.remind_win.hide()
+                with self._app._reminder_win_lock:
+                    self._app.remind_win.resize(400, h, FixPoint.NORTH | FixPoint.WEST)
+                    # 新提醒：高度调好后马上显示（页面来不及回调时由兜底定时器显示）
+                    if getattr(self._app, "_pending_show", False):
+                        self._app._pending_show = False
+                        self._app.remind_win.show()
+                        self._app._reminder_visible = True
+                    elif not getattr(self._app, "_reminder_visible", False):
+                        # 坑：pywebview 的 resize() 内部用的是 SetWindowPos(..., SWP_SHOWWINDOW)，
+                        # 会把刚隐藏的窗口重新显示出来。填完成情况→确认完成后页面会收缩高度，
+                        # 这次「量高」发生在隐藏之后，窗口就又被顶出来，看起来像「按了没反应」。
+                        # 所以窗口本来就该是隐藏状态时，量完高再藏回去。
+                        self._app.remind_win.hide()
         except Exception as e:
             _log("调整提醒窗高度失败: %s" % e)
 
@@ -2888,6 +2893,11 @@ class App:
         # 提醒窗当前是否处于显示状态：resize() 带 SWP_SHOWWINDOW，会把隐藏的窗口重新顶出来，
         # 所以量完高后要按这个标记把窗口藏回去
         self._reminder_visible = False
+        # pywebview 的 js_bridge_call 每次调用都新开一个线程（util.py 里 Thread(target=_call)），
+        # hide_reminder 和随后的 resize_reminder 会并发执行：resize() 内部带 SWP_SHOWWINDOW，
+        # 一旦检查标记和调用 resize/hide 之间被另一个线程插入，刚隐藏的弹窗又会被顶出来。
+        # 提醒窗的显示 / 隐藏 / 改高统一在这把可重入锁里串行化。
+        self._reminder_win_lock = threading.RLock()
 
     def make_icon(self):
         # 托盘图标直接复用 exe 的 icon.ico，保证两者始终一致；读取失败再降级为代码绘制。
@@ -3290,11 +3300,12 @@ class App:
                 try:
                     # 先渲染并量高：页面量完会回调 resize_reminder，由它把窗口调到合适高度再显示，
                     # 避免先弹出固定 300px 再跳一下；页面异常没回调时，0.5 秒后兜底显示。
-                    self._pending_show = True
-                    self.remind_win.evaluate_js(f"showReminder({payload})")
-                    t = threading.Timer(0.5, self._show_reminder_fallback)
-                    t.daemon = True
-                    t.start()
+                    with self._reminder_win_lock:
+                        self._pending_show = True
+                        self.remind_win.evaluate_js(f"showReminder({payload})")
+                        t = threading.Timer(0.5, self._show_reminder_fallback)
+                        t.daemon = True
+                        t.start()
                 except Exception as e:
                     self._pending_show = False
                     _log(f"桌面提醒窗显示失败，回退主窗口：{e}")
@@ -3307,15 +3318,16 @@ class App:
 
     def _show_reminder_fallback(self):
         """页面没回调 resize_reminder 时的兜底：先把窗口显示出来，别让提醒卡住不弹。"""
-        if not getattr(self, "_pending_show", False):
-            return
-        self._pending_show = False
-        try:
-            if self.remind_win:
-                self.remind_win.show()
-                self._reminder_visible = True
-        except Exception as e:
-            _log(f"兜底显示提醒窗失败：{e}")
+        with self._reminder_win_lock:
+            if not getattr(self, "_pending_show", False):
+                return
+            self._pending_show = False
+            try:
+                if self.remind_win:
+                    self.remind_win.show()
+                    self._reminder_visible = True
+            except Exception as e:
+                _log(f"兜底显示提醒窗失败：{e}")
 
     def reminder_done(self):
         """提醒浮窗已隐藏：释放占位，继续显示下一条。"""
@@ -3342,8 +3354,9 @@ class App:
         with self._reminder_lock:
             self._reminder_queue.clear()
         self._reminder_showing = False
-        self._pending_show = False
-        self._reminder_visible = False
+        with self._reminder_win_lock:
+            self._pending_show = False
+            self._reminder_visible = False
         self._last_poll_ts = None
         self._dnd_hold_pending = False
         # 不在 JS 桥接调用栈里直接 evaluate_js（可能和 UI 线程互等），延迟一点再清窗口
@@ -3353,12 +3366,13 @@ class App:
 
     def _reset_reminder_windows(self):
         try:
-            if self.remind_win:
-                try:
-                    self.remind_win.evaluate_js("window.resetReminder && window.resetReminder()")
-                except Exception:
-                    pass
-                self.remind_win.hide()
+            with self._reminder_win_lock:
+                if self.remind_win:
+                    try:
+                        self.remind_win.evaluate_js("window.resetReminder && window.resetReminder()")
+                    except Exception:
+                        pass
+                    self.remind_win.hide()
         except Exception as e:
             _log("恢复后隐藏提醒窗失败：%s" % e)
 
