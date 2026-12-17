@@ -1,9 +1,9 @@
 {
-  "version": "0.1.5",
-  "tag": "v0.1.5",
-  "url": "https://github.com/peacine/RemindMe/releases/download/v0.1.5/RemindMe.exe",
-  "asset_url": "https://api.github.com/repos/peacine/RemindMe/releases/assets/896081414",
-  "size": 16052522,
-  "sha256": "28a2c9b1479a8787d2186753550f832a9e08e0d0011ede845afb7f3a507ba240",
-  "notes": "## v0.1.5 更新内容\n\n- 修复提醒窗：「已完成」确认完成后弹窗会稳定关闭，不再闪回初始状态、也不需要再点一次；完成备注不再自动带入上一条的内容。\n- 填写完成情况时收起上方「进行中 / 已完成」按钮行，只保留「取消 / 确认完成」，避免英文界面两个按钮都叫 Done 时误点。\n- 修复提醒窗切换语言后按钮/标题与动态文案中英混杂：每次弹出都按当前语言重写标题、标签、按钮与输入框提示。\n- 侧栏展开 / 收起时导航图标位置保持不动。\n- 待办卡片四边边框统一为同色同粗细。\n- 检查更新优先读取 jsDelivr 静态清单 update.json（不占 GitHub API 配额），失败自动回退 GitHub Releases API。"
+  "version": "0.1.6",
+  "tag": "v0.1.6",
+  "url": "https://github.com/peacine/RemindMe/releases/download/v0.1.6/RemindMe.exe",
+  "asset_url": "https://api.github.com/repos/peacine/RemindMe/releases/assets/896350938",
+  "size": 16053418,
+  "sha256": "d7685cbd89bddd15fa588bf98cb9e46a2471d95f8d05b60e5026126fab7900b0",
+  "notes": "## v0.1.6 更新内容\n\n- 桌面提醒浮窗支持按住顶部区域拖动：按住顶部标签/标题/顶部留白即可移动弹窗，实时跟随鼠标；关闭按钮、备注区、完成情况输入框和操作按钮都不会误触发拖动。\n- 顶部拖动区域保持普通箭头光标，不显示抓手图标。\n- 拖动后的位置在本次运行期间保持，后续提醒沿用新位置；重启后回到默认右上角。"
 }
