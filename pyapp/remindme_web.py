@@ -87,6 +87,14 @@ UPDATE_API = os.environ.get(
 UPDATE_MANIFEST_URL = os.environ.get(
     "REMINDME_UPDATE_MANIFEST_URL",
     "https://cdn.jsdelivr.net/gh/%s@master/update.json" % UPDATE_REPO)
+# 参考 Tools3000 的多源更新检测：清单也走多个镜像，主源被墙/超时自动换下一个；
+# 都拿不到清单再回退 GitHub Releases API。设置环境变量时只用指定地址（测试用）。
+UPDATE_MANIFEST_MIRRORS = (
+    "https://cdn.jsdelivr.net/gh/%s@master/update.json" % UPDATE_REPO,
+    "https://fastly.jsdelivr.net/gh/%s@master/update.json" % UPDATE_REPO,
+    "https://raw.githubusercontent.com/%s/master/update.json" % UPDATE_REPO,
+)
+UPDATE_RELEASE_PAGE = "https://github.com/%s/releases" % UPDATE_REPO
 UPDATE_ASSET = "RemindMe.exe"
 UPDATE_DIR = os.path.join(app_dir(), "updates")
 UPDATE_STATUS = os.path.join(app_dir(), "update_status.json")
@@ -411,6 +419,14 @@ def update_msg(kind):
     return zh[kind]
 
 
+def update_available_notice(ver, cur):
+    """后台自动检查发现新版本时的系统通知文案（跟随界面语言）。"""
+    if current_lang() == "en":
+        return ("Update available",
+                "RemindMe v%s is available (current v%s). Open Settings to update." % (ver, cur))
+    return ("发现新版本", "RemindMe v%s 已发布（当前 v%s），打开设置页即可更新" % (ver, cur))
+
+
 # ---------------- 手动更新 ----------------
 # 流程：检查 GitHub Releases → 下载 exe → 校验 → 启动独立 PowerShell 更新器。
 # 更新器等本程序退出后替换文件、重新启动；新进程活不下来就自动把备份换回去。
@@ -419,6 +435,23 @@ _UPDATE_PROGRESS = {"percent": -1, "downloaded": 0, "total": 0}
 # 403 rate limit，再被界面笼统报成「网络失败」。缓存一小段时间，避免自伤额度。
 _UPDATE_CHECK_CACHE = {"ts": 0.0, "data": None}
 _UPDATE_CHECK_TTL = 180  # 秒：3 分钟内重复检查直接复用上次结果
+# 版本检测状态（界面/托盘通知/后台自动检查共享）。status: idle / checking / done / error
+_UPDATE_STATE_LOCK = threading.RLock()
+_UPDATE_STATE = {"status": "idle", "result": None, "error": "", "at": 0.0}
+_UPDATE_CHECK_LOCK = threading.Lock()
+_UPDATE_NOTIFIED = set()   # 本次运行已提醒过的版本，避免反复打扰
+
+
+def _update_state_snapshot():
+    with _UPDATE_STATE_LOCK:
+        return {"status": _UPDATE_STATE["status"],
+                "result": dict(_UPDATE_STATE["result"]) if isinstance(_UPDATE_STATE["result"], dict) else None,
+                "error": _UPDATE_STATE["error"], "at": _UPDATE_STATE["at"]}
+
+
+def _set_update_state(status, result=None, error=""):
+    with _UPDATE_STATE_LOCK:
+        _UPDATE_STATE.update(status=status, result=result, error=error, at=time.time())
 
 
 def _ver_tuple(text):
@@ -449,8 +482,23 @@ def _exe_backups(exe):
 def update_info():
     exe = _update_exe_path()
     backups = _exe_backups(exe)
+    snap = _update_state_snapshot()
+    # 进程刚启动还没自动检查时，先用磁盘上上次成功的检查结果填充界面（不显示「暂时无法在线检查」）
+    if snap["status"] == "idle":
+        c = _load_update_cache()
+        if c and str(c.get("result", {}).get("current", "")) == str(APP_VERSION):
+            r = dict(c["result"])
+            r["checked_at"] = c.get("at", 0)
+            snap = {"status": "done", "result": r, "error": "", "at": c.get("at", 0)}
+    try:
+        settings = load_settings()
+    except Exception:
+        settings = {}
     return {"ok": bool(exe), "current": APP_VERSION, "exe": exe,
-            "has_backup": bool(backups), "backup": backups[0] if backups else ""}
+            "has_backup": bool(backups), "backup": backups[0] if backups else "",
+            "auto_check": bool(settings.get("auto_check_update", True)),
+            "dismissed": str(settings.get("update_dismissed_version") or ""),
+            "state": snap}
 
 
 def _release_json():
@@ -460,11 +508,21 @@ def _release_json():
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def _manifest_json():
-    req = urllib.request.Request(UPDATE_MANIFEST_URL, headers={
+def _manifest_json(url=None):
+    req = urllib.request.Request(url or UPDATE_MANIFEST_URL, headers={
         "User-Agent": UPDATE_UA, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _manifest_urls():
+    if os.environ.get("REMINDME_UPDATE_MANIFEST_URL"):
+        return [UPDATE_MANIFEST_URL]
+    urls = [UPDATE_MANIFEST_URL]
+    for u in UPDATE_MANIFEST_MIRRORS:
+        if u not in urls:
+            urls.append(u)
+    return urls
 
 
 def _build_update_result(info, tag, ver, url, asset_url, size, sha256, notes):
@@ -480,34 +538,40 @@ def _build_update_result(info, tag, ver, url, asset_url, size, sha256, notes):
         "size": size,
         "sha256": sha256,
         "notes": notes,
+        "release_url": "https://github.com/%s/releases/tag/%s" % (UPDATE_REPO, tag),
         "has_backup": info["has_backup"],
     }
 
 
 def _check_update_manifest(info):
-    """读 jsDelivr 静态清单；清单缺失/超时/格式不对时返回 None 交给 GitHub API 兜底。"""
-    try:
-        data = _manifest_json()
-        if not isinstance(data, dict):
-            raise ValueError("bad manifest")
-        tag = str(data.get("tag") or "").strip()
-        ver = _ver_tuple(data.get("version") or tag)
-        if not ver:
-            raise ValueError("bad version")
-        if not tag:
-            tag = "v" + ".".join(str(v) for v in ver)
-        url = str(data.get("url") or "").strip()
-        if not url:
-            url = "https://github.com/%s/releases/download/%s/%s" % (UPDATE_REPO, tag, UPDATE_ASSET)
-        size = int(data.get("size") or 0)
-        sha = str(data.get("sha256") or "").strip().lower()
-        notes = str(data.get("notes") or "").strip()[:600]
-        return _build_update_result(
-            info, tag, ver, url, str(data.get("asset_url") or "").strip(),
-            size, sha, notes)
-    except Exception as e:
-        _log("清单检查更新失败（%s）：%s" % (UPDATE_MANIFEST_URL, e))
-        return None
+    """读静态清单（jsDelivr 主源 + 备用镜像）；全部失败时返回 None 交给 GitHub API 兜底。"""
+    last_err = None
+    for manifest_url in _manifest_urls():
+        try:
+            data = _manifest_json(manifest_url)
+            if not isinstance(data, dict):
+                raise ValueError("bad manifest")
+            tag = str(data.get("tag") or "").strip()
+            ver = _ver_tuple(data.get("version") or tag)
+            if not ver:
+                raise ValueError("bad version")
+            if not tag:
+                tag = "v" + ".".join(str(v) for v in ver)
+            url = str(data.get("url") or "").strip()
+            if not url:
+                url = "https://github.com/%s/releases/download/%s/%s" % (UPDATE_REPO, tag, UPDATE_ASSET)
+            size = int(data.get("size") or 0)
+            sha = str(data.get("sha256") or "").strip().lower()
+            notes = str(data.get("notes") or "").strip()[:600]
+            return _build_update_result(
+                info, tag, ver, url, str(data.get("asset_url") or "").strip(),
+                size, sha, notes)
+        except Exception as e:
+            last_err = e
+            _log("清单检查更新失败（%s）：%s" % (manifest_url, e))
+    if last_err is not None:
+        _log("所有更新清单源均失败，回退 GitHub API")
+    return None
 
 
 def _load_update_cache():
@@ -527,7 +591,7 @@ def _save_update_cache(result):
     try:
         keep = {k: result.get(k) for k in (
             "ok", "current", "latest", "available", "tag", "url", "asset_url",
-            "size", "sha256", "notes")}
+            "release_url", "size", "sha256", "notes")}
         with open(UPDATE_CACHE, "w", encoding="utf-8") as f:
             json.dump({"at": time.time(), "result": keep}, f, ensure_ascii=False)
     except Exception as e:
@@ -548,7 +612,7 @@ def _cached_result(info):
     return r
 
 
-def check_update():
+def _check_update_impl():
     """查询最新 Release；返回结构固定，界面据此决定是否显示「下载并安装」。"""
     info = update_info()
     if not info["ok"]:
@@ -617,6 +681,51 @@ def check_update():
     _UPDATE_CHECK_CACHE.update(ts=time.time(), data=result)
     _save_update_cache(result)
     return result
+
+
+def check_update():
+    """带状态记录的检查入口：同时供手动点击、后台自动检查和测试调用。"""
+    with _UPDATE_CHECK_LOCK:
+        _set_update_state("checking")
+        try:
+            r = _check_update_impl()
+        except Exception as e:
+            _log("检查更新异常：%s" % e)
+            r = {"ok": False, "error": update_msg("connect")}
+        if r.get("ok"):
+            _set_update_state("done", result=r)
+        else:
+            _set_update_state("error", result=None, error=r.get("error") or update_msg("connect"))
+        return r
+
+
+def dismiss_update(version):
+    """忽略某个版本的更新提醒（自动检查不再通知；手动检查仍可更新）。"""
+    ver = str(version or "").strip()
+    if ver:
+        update_settings(lambda s: s.__setitem__("update_dismissed_version", ver))
+    return True
+
+
+def restore_update_notice():
+    """恢复被忽略版本的更新提醒。"""
+    update_settings(lambda s: s.pop("update_dismissed_version", None))
+    return True
+
+
+def consume_whats_new():
+    """升级到新版本后首次启动：取出更新器安装前记下的更新内容，展示一次后清掉。"""
+    s = load_settings()
+    pending = s.get("pending_whats_new")
+    if not isinstance(pending, dict):
+        return {"ok": False}
+    ver = str(pending.get("version") or "")
+    notes = str(pending.get("notes") or "")
+    if not ver or ver != str(APP_VERSION):
+        update_settings(lambda x: x.pop("pending_whats_new", None))
+        return {"ok": False}
+    update_settings(lambda x: x.pop("pending_whats_new", None))
+    return {"ok": True, "version": ver, "notes": notes, "current": APP_VERSION}
 
 
 def _download_update(info):
@@ -817,6 +926,12 @@ def install_update():
     backup = "%s.bak_%s" % (exe, datetime.now().strftime("%Y%m%d_%H%M%S"))
     script = _make_update_script("install", exe, new_file, backup, r["latest"])
     _write_update_status("install", "pending", "", r["latest"], backup)
+    # 新版本起来后弹一次「更新内容」；版本号对不上时自动忽略（例如回退到旧版）
+    try:
+        update_settings(lambda s: s.__setitem__(
+            "pending_whats_new", {"version": str(r["latest"]), "notes": str(r.get("notes") or "")}))
+    except Exception as e:
+        _log("保存更新内容失败：%s" % e)
     try:
         _start_updater(script)
     except Exception as e:
@@ -2552,12 +2667,37 @@ class Api:
         """界面「关于」显示的版本号：与 exe 文件属性同源（version.py）。"""
         return APP_VERSION
 
-    # ---- 手动更新 ----
+    # ---- 手动更新 / 版本检测 ----
     def update_info(self):
         return update_info()
 
     def check_update(self):
-        return check_update()
+        r = check_update()
+        try:
+            if r.get("ok") and r.get("available"):
+                _UPDATE_NOTIFIED.add(str(r.get("latest") or ""))
+        except Exception:
+            pass
+        return r
+
+    def dismiss_update(self, version):
+        return dismiss_update(version)
+
+    def restore_update_notice(self):
+        return restore_update_notice()
+
+    def consume_whats_new(self):
+        return consume_whats_new()
+
+    def set_auto_check_update(self, enabled):
+        enabled = bool(enabled)
+        update_settings(lambda s: s.__setitem__("auto_check_update", enabled))
+        if enabled:
+            try:
+                self._app.kick_update_check()
+            except Exception:
+                pass
+        return enabled
 
     def install_update(self):
         return install_update()
@@ -3213,21 +3353,46 @@ class App:
             self.window.evaluate_js("setPage('settings')")
 
     def _tray_quit(self, *_):
+        # 退出要快：旧实现同步 tray.stop() + window.destroy()（WinForms/WebView2 逐层销毁）
+        # 要等 1~2 秒；若只换成 os._exit(0)，ExitProcess 卸载 DLL（.NET/WinForms/WebView2）
+        # 仍会再卡约 2 秒。这里只做毫秒级清理（写日志、移除托盘图标），然后调用
+        # kernel32.TerminateProcess 立即结束进程，不执行 DLL 卸载。
+        # 注意：GetCurrentProcess 必须声明 restype=c_void_p，否则 64 位下伪句柄被截断成
+        # 32 位导致 TerminateProcess 失败（ERROR_INVALID_HANDLE）。
+        if getattr(self, "_quitting", False):
+            return
+        self._quitting = True
         self.running = False
+        try:
+            _log("退出程序")
+        except Exception:
+            pass
         # 让全局热键线程的 GetMessage 退出，避免残留
         try:
             if self._hotkey_thread_id:
                 ctypes.windll.user32.PostThreadMessageW(self._hotkey_thread_id, 0x0012, 0, 0)
         except Exception:
             pass
+        # 直接从任务栏删除图标（一次 Shell_NotifyIcon NIM_DELETE），避免留下幽灵图标；
+        # 不调用 tray.stop()：它要 join 线程，还会触发隐藏窗口销毁
         try:
-            if self.tray: self.tray.stop()
+            if self.tray:
+                self.tray._hide()
+                self.tray._running = False
         except Exception:
             pass
         try:
-            if self.window: self.window.destroy()
-        except Exception:
-            pass
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            k32.TerminateProcess.restype = ctypes.c_int
+            k32.TerminateProcess(k32.GetCurrentProcess(), 0)
+        except Exception as e:
+            try:
+                _log("快速退出失败，回退 os._exit：%s" % e)
+            except Exception:
+                pass
+        # TerminateProcess 正常不会返回；万一失败再退回 os._exit
         os._exit(0)
 
     def notify(self, title, msg):
@@ -3431,6 +3596,65 @@ class App:
                     self.remind_win.hide()
         except Exception as e:
             _log("恢复后隐藏提醒窗失败：%s" % e)
+
+    # ---- 版本自动检测（参考 Tools3000：后台静默检查，发现新版本通知，不自动安装） ----
+    def update_loop(self):
+        """启动后稍等再检查一次，之后每 6 小时自动检查（可在设置里关闭）。"""
+        time.sleep(2.5)
+        while self.running:
+            try:
+                if bool(load_settings().get("auto_check_update", True)):
+                    self.auto_check_update()
+            except Exception as e:
+                _log(f"自动检查更新异常：{e}")
+            time.sleep(6 * 3600)
+
+    def kick_update_check(self):
+        """开启自动检查后立即补查一次（后台线程，不阻塞界面）。"""
+        if getattr(self, "_update_kick_running", False):
+            return
+        self._update_kick_running = True
+        def run():
+            try:
+                if self.running:
+                    self.auto_check_update()
+            finally:
+                self._update_kick_running = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def auto_check_update(self):
+        r = check_update()
+        try:
+            announce = False
+            if r.get("ok") and r.get("available"):
+                ver = str(r.get("latest") or "")
+                dismissed = str(load_settings().get("update_dismissed_version") or "")
+                if ver and ver != dismissed and ver not in _UPDATE_NOTIFIED:
+                    _UPDATE_NOTIFIED.add(ver)
+                    visible = False
+                    try:
+                        hwnd = _window_hwnd(self.window) or _hwnd_by_title()
+                        visible = bool(hwnd and ctypes.windll.user32.IsWindowVisible(
+                            ctypes.c_void_p(int(hwnd))))
+                    except Exception:
+                        visible = False
+                    if visible:
+                        announce = True  # 窗口开着：由页面弹轻提示 + 刷新设置页更新面板
+                    else:
+                        title, body = update_available_notice(ver, r.get("current") or APP_VERSION)
+                        self.notify(title, body)
+            self.push_update_state(announce)
+        except Exception as e:
+            _log(f"推送更新状态失败：{e}")
+
+    def push_update_state(self, announce=False):
+        try:
+            if self.window:
+                self.window.evaluate_js(
+                    "window.onUpdateChecked && window.onUpdateChecked(%s)"
+                    % ("true" if announce else "false"))
+        except Exception as e:
+            _log(f"通知前端刷新更新状态失败：{e}")
 
     def auto_backup_loop(self):
         """每 60 秒调用一次 auto_backup_tick：本小时还没备份过就备一份。
@@ -4130,6 +4354,7 @@ def main():
     # 避免占用系统组合键。setup_hotkeys 及热键相关接口保留但不启用。
     threading.Thread(target=app.reminder_loop, daemon=True).start()
     threading.Thread(target=app.auto_backup_loop, daemon=True).start()
+    threading.Thread(target=app.update_loop, daemon=True).start()
     _log("进入 webview.start()")
     webview.start(private_mode=False)
     _log("webview.start() 已返回，程序退出")

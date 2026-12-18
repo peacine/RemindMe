@@ -4,7 +4,7 @@
 
 A lightweight Windows to-do and reminder tool. A single-file, portable exe — just double-click to run. No Python / .NET SDK / Visual Studio required.
 
-To-dos, settings, and backups all stay on your machine: no account, no telemetry, no background uploads. The only network access happens when you explicitly click "Check for updates" in Settings, which queries GitHub Releases for the latest version and downloads the new executable.
+To-dos, settings, and backups all stay on your machine: no account, no telemetry, no background uploads. The only network access is update checking against GitHub's version manifest / Releases, which can be turned off in Settings.
 
 ## Quick start
 
@@ -63,18 +63,24 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 
 ### App update
 
-- In Settings, "App update → Check for updates" reads the latest version and compares it with the built-in version; "Download and install" appears only when a newer version exists. The check first reads the static manifest `update.json` on jsDelivr (`https://cdn.jsdelivr.net/gh/peacine/RemindMe@master/update.json`), which does not consume the anonymous GitHub API quota and avoids 403 rate limiting from shared proxy exits; if the manifest times out or is malformed, it automatically falls back to the GitHub Releases API.
+- **Automatic update check** (on by default): runs about 2.5 seconds after launch, then every 6 hours. When a newer version is found, the app shows a "New version vX available" toast if the main window is visible, or a tray notification when it is hidden/minimized. Can be turned off in Settings; turning it back on checks immediately.
+- **Update panel state machine**: `Checking…` → up to date / update available (`New version vX · current vY`) / check failed; repeated clicks are ignored while checking.
+- **Skip this version / Notify me again**: skipping a version persists to settings so neither automatic checks nor the panel keep nagging; "Notify me again" clears it and re-checks immediately.
+- **What's New**: when installing an update, the release notes of that version are written to settings; on the next launch the app shows a one-time "Updated to vX" dialog with the release notes (user/release text is never translated), dismissed by "Got it". The update panel also shows the release notes directly when a newer version is available.
+- In Settings, "About → Check for updates" reads the latest version and compares it with the built-in version; "Update now" appears only when a newer version exists. The check tries the static manifest `update.json` on several mirrors in order (`cdn.jsdelivr.net` → `fastly.jsdelivr.net` → `raw.githubusercontent.com`), which does not consume the anonymous GitHub API quota and avoids 403 rate limiting from shared proxy exits; if all manifests time out or are malformed, it automatically falls back to the GitHub Releases API.
 - The downloaded exe is verified by file size, PE header, and the SHA-256 provided by the GitHub asset. Replacement is performed by a separate updater after this app exits, followed by an automatic restart; to-do data is unaffected. The updater's status file distinguishes in-progress from final states, so the new version waits until the update actually finishes (success / failure) before reporting the result instead of showing it one launch cycle late.
 - If the new version fails to start, the updater automatically restores the old one and restarts; you can also click "Roll back" at any time (the exe directory keeps the last 5 `.bak_` copies).
 - Downloads try the GitHub direct link first, then fall back to the GitHub API asset channel; if the network is unavailable, an error is shown and local use continues normally.
 - Check results are cached in memory for 3 minutes and persisted to disk. On GitHub rate limiting (403 / 429), a missing repository, or a network failure, the last successful result is returned with a "last checked result" note instead of a vague "network failure". A cache from a different app version is discarded.
-- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag and the repository's root `update.json` must match it (currently `v0.1.6`) for the update check to recognize a new version. After each release, update `update.json` and purge jsDelivr's cache.
+- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag and the repository's root `update.json` must match it (currently `v0.1.7`) for the update check to recognize a new version. After each release, update `update.json` and purge jsDelivr's cache.
 
 ### Interface
 
-- Fluent-style design, light/dark themes follow Windows automatically, with a uniform 10px corner radius. Simplified Chinese / English switching is supported, and switching languages in Settings keeps you on the current page instead of jumping back to To-dos; the language options always keep their native names (中文 / English), so "中文" is not turned into "Chinese" in English mode. In English mode, dynamically rendered status badges on to-do cards (In progress / Overdue, etc.), the archive tree, calendar, and detail dialogs are all translated, while user-entered titles and notes stay as typed.
+- Fluent-style design, light/dark themes follow Windows automatically, with a uniform 10px corner radius. Simplified Chinese / English switching is supported, keeps you on the current page, and **rewrites text in place without reloading the page** (no full-page flash). The translation is reversible, so switching back to Chinese restores all original text, while user-entered titles and notes stay as typed. The language options always keep their native names (中文 / English), so "中文" is not turned into "Chinese" in English mode. In English mode, dynamically rendered status badges on to-do cards (In progress / Overdue, etc.), the archive tree, calendar, and detail dialogs are all translated.
+- **A "Saved successfully" toast appears after any setting change** (top-right, fades out after 2.8s), covering theme, language, close action, reminder stay mode, DND, autostart, auto backup, retention/directory, and update switches.
+- **Closing the window with "Exit" quits immediately**: the tray icon is removed and the process exits without waiting for thread shutdown or tearing down WebView2 layer by layer (which took 1–2 seconds before).
 - **Custom title bar** fixed at 36px, using the same icon as the exe, with identical height in normal and maximized states.
-- **Collapsible sidebar (67px icon rail)**: the blue selected background is drawn by a single pseudo-element that shrinks on the same animation curve as the sidebar, so the transition is continuous with no color jump. Expanded and collapsed states share the same left padding, so icons keep the same horizontal position while toggling; when collapsed, the icon is centered in a 43px rounded block and the unread badge moves to the icon's top-right corner.
+- **Collapsible sidebar (67px icon rail)**: the blue selected background is drawn by a single pseudo-element that shrinks on the same animation curve as the sidebar, so the transition is continuous with no color jump. Expanded and collapsed states share the same left padding, so icons keep the same horizontal position while toggling; when collapsed, the icon is centered in a 43px rounded block; the to-do count badge is hidden during the collapse animation and only appears as red digits (no dot background) at the icon's top-right corner once the sidebar has fully collapsed (it returns to the inline badge when expanded).
 - **Opens at 3/4 of the screen work area, centered**; resize from **all four corners and all four edges**, with a minimum of 2/3 of the work area. Edges you are not dragging stay put.
 - **Remembers the last position and size**: written to `settings.json` immediately after a move or resize and restored on the next launch; after a resolution change, scaling change, or monitor removal the window is clamped back into the visible area instead of landing off-screen.
 - **Maximization uses the current monitor's work area**, so a taskbar docked on any of the four sides is never covered; switching sides, resolution, or monitor is followed within 1 second.
@@ -88,15 +94,19 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 | --- | --- | --- |
 | General | Run at startup | Start silently in the tray after Windows login |
 | | Language | Simplified Chinese / English; switching stays on the current page; options always use each language's native name (中文 / English) |
-| | On window close | Minimize to tray / Exit |
+| | On window close | Minimize to tray / Exit (Exit terminates immediately with no 1–2s delay) |
 | | Reminder stay | Auto-dismiss after 10 seconds / Stay on top until closed |
 | | Do-not-disturb period | Toggle + start/end times, supports crossing midnight; reminders are held and merged when it ends |
 | Data | Auto backup | Once per hour |
 | | Backup directory | Where automatic backups are saved; configurable |
 | | Backup retention | 7 / 15 / 30 / 90 / 180 days, checked and cleaned daily |
 | | Backup / Restore data | Manual backup and restore; action buttons share the same width |
-| App update | Check for updates / Download and install | Fetch a new exe from GitHub Releases, verify, replace, and roll back on failure |
+| About | Automatic update check | Once after launch, then every 6 hours; shows a toast or tray notification when a new version exists |
+| | Check for updates / Update now | Multi-mirror manifest check, verify and replace; roll back on failure |
+| | Skip this version / Notify me again | Skip reminders for that version, or restore them and re-check; release notes are shown directly in the panel when an update is found |
 | | Roll back | Restore the previous `.bak_` copy and restart (shown when a backup exists) |
+
+> Every setting change shows a "Saved successfully" toast.
 
 > Global hotkeys and reminder sounds have been removed, so the app no longer reserves system key combinations or plays a notification sound.
 
@@ -173,7 +183,7 @@ Once the new build is confirmed working, remove `RemindMe.exe.bak_*`, `dist_new\
 | Check-result cache | `%LOCALAPPDATA%\RemindMe\update_cache.json` (fallback when rate-limited or offline) |
 | Update cache | `%LOCALAPPDATA%\RemindMe\updates\` (downloaded exe and update script; the exe is removed after a successful install) |
 
-To-dos and settings never leave your machine. The only network activity is the GitHub Releases API call when you click "Check for updates" to download a newer exe; no to-do content or usage statistics are sent. Clicking an http(s) link in notes or completion text opens the page in your default browser.
+To-dos and settings never leave your machine. The only network activity is: automatic version checks after launch and every 6 hours (can be disabled in Settings), manual "Check for updates", and downloading a new version — all limited to the `update.json` manifest mirrors (jsDelivr / raw.githubusercontent) and GitHub Releases; no to-do content or usage statistics are sent. Clicking an http(s) link in notes or completion text opens the page in your default browser.
 
 ## Known limitations
 

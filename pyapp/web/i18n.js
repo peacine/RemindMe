@@ -146,7 +146,7 @@
     '最多保留 ': 'Keep at most ', '内的备份': ' of backups',
 
     // 手动更新
-    '程序更新': 'App update', '检查 GitHub 上的新版本': 'Check GitHub for a newer version',
+    '检查 GitHub 上的新版本': 'Check GitHub for a newer version',
     '更新只替换程序，待办数据保持不变': 'Only the app is replaced; your to-dos stay untouched',
     '检查更新': 'Check for updates',
     '检查中…': 'Checking…', '下载并安装': 'Download & install',
@@ -199,7 +199,28 @@
     '（ISO 周）': ' (ISO week)',
     '已取消': 'Cancelled',
     '正在读取待办…': 'Loading to-dos…',
-    '重新加载': 'Reload', '切换语言后界面会重新加载': 'The interface reloads after switching language'
+    '重新加载': 'Reload', '切换语言后界面会重新加载': 'The interface reloads after switching language',
+
+    // 设置保存反馈 / 自动版本检测（参考 Tools3000 的更新面板）
+    '保存成功': 'Saved successfully',
+    '自动检查更新': 'Check for updates automatically',
+    '启动时和每隔几小时自动检查新版本，发现后会提醒你，不会自动安装':
+      'Checks for new versions on startup and every few hours, notifies you, and never installs automatically',
+    '立即更新': 'Update now',
+    '忽略此版本': 'Skip this version',
+    '恢复提醒': 'Notify me again',
+    '正在检查最新版本…': 'Checking for the latest version…',
+    '已是最新版本': 'Up to date',
+    ' · 当前 v': ' · current v',
+    ' · 已忽略该版本提醒': ' · skipped this version',
+    '更新内容': "What's new",
+    '已忽略该版本的更新提醒': 'Skipped notifications for this version',
+    '已恢复更新提醒，正在重新检查最新版本': 'Notifications restored; checking again…',
+    '打开设置页即可下载更新': 'Open Settings to download and install',
+    '已更新到 ': 'Updated to ',
+    '新版本已安装。': 'The new version is installed.',
+    '新版本内容': "What's new",
+    '知道了': 'Got it'
   };
 
   // 长键优先，避免「今天」被「天」先替换掉
@@ -211,6 +232,12 @@
   // 当前正在翻译的节点。DOM 观察者对动态节点的跳过判断有时不可靠，
   // 这里在翻译函数入口再按节点硬拦一次，确保用户输入的标题/备注原样保留。
   var currentNode = null;
+
+  // 记录被翻译前的原文 / 译文：切回中文时按原文精确还原，不依赖英→中反查
+  // （反查会撞多义词，例如「今天」和「回到今天」都译成 Today）。
+  // 节点文本被业务代码重新赋值后，旧记录不再匹配，新中文会重新翻译并覆盖记录。
+  var textMap = new WeakMap();
+  var attrMap = new WeakMap();
 
   function isUserData(node) {
     if (!node) return false;
@@ -251,45 +278,86 @@
 
   function translateAttrs(el) {
     if (isUserData(el)) return;
+    var recMap = attrMap.get(el);
     currentNode = el;
     try {
       for (var i = 0; i < ATTRS.length; i++) {
         var a = ATTRS[i];
         if (!el.hasAttribute(a)) continue;
         var v = el.getAttribute(a);
+        var rec = recMap && recMap[a];
+        if (rec && rec.out === v) continue; // 已是译文，不重复翻
         var nv = t(v);
-        if (nv !== v) el.setAttribute(a, nv);
+        if (nv !== v) {
+          el.setAttribute(a, nv);
+          if (!recMap) { recMap = {}; attrMap.set(el, recMap); }
+          recMap[a] = { src: v, out: nv };
+        } else if (rec) {
+          delete recMap[a];
+        }
       }
     } finally {
       currentNode = null;
     }
   }
 
+  function restoreAttrs(el) {
+    var recMap = attrMap.get(el);
+    if (!recMap) return;
+    for (var a in recMap) {
+      if (!Object.prototype.hasOwnProperty.call(recMap, a)) continue;
+      var rec = recMap[a];
+      if (el.getAttribute(a) === rec.out) el.setAttribute(a, rec.src);
+      delete recMap[a];
+    }
+    attrMap.delete(el);
+  }
+
+  function translateTextEl(node) {
+    if (node.parentElement && node.parentElement.closest('[data-i18n-skip]')) return;
+    var v = node.nodeValue;
+    if (!v || !/\S/.test(v)) return;
+    var rec = textMap.get(node);
+    if (rec && rec.out === v) return; // 已是译文，不重复翻
+    currentNode = node;
+    var nv = t(v);
+    currentNode = null;
+    if (nv !== v) {
+      textMap.set(node, { src: v, out: nv });
+      node.nodeValue = nv;
+    } else if (rec) {
+      textMap.delete(node); // 值已变回无需翻译的内容，旧记录作废
+    }
+  }
+
+  function restoreTextEl(node) {
+    var rec = textMap.get(node);
+    if (!rec) return;
+    if (node.nodeValue === rec.out) node.nodeValue = rec.src;
+    textMap.delete(node);
+  }
+
   // 显式递归：遇到 data-i18n-skip 直接整棵子树不进，比 TreeWalker 的过滤更可靠
-  function walkNode(node) {
+  function walkNode(node, mode) {
     if (!node) return;
     if (node.nodeType === 1) {
       var tag = node.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE') return;
       if (node.hasAttribute('data-i18n-skip')) return;
-      translateAttrs(node);
-      for (var c = node.firstChild; c; c = c.nextSibling) walkNode(c);
+      if (mode === 'restore') restoreAttrs(node); else translateAttrs(node);
+      for (var c = node.firstChild; c; c = c.nextSibling) walkNode(c, mode);
     } else if (node.nodeType === 3) {
-      // 递归入口本身可能就是文本节点，这里再按父元素判一次用户数据
-      if (node.parentElement && node.parentElement.closest('[data-i18n-skip]')) return;
-      var v = node.nodeValue;
-      if (!v || !/\S/.test(v)) return;
-      currentNode = node;
-      var nv = t(v);
-      currentNode = null;
-      if (nv !== v) node.nodeValue = nv;
+      if (mode === 'restore') restoreTextEl(node); else translateTextEl(node);
     }
   }
 
   function translateTree(root) {
-    if (lang !== 'en' || !root) return;
+    if (!root) return;
     applying = true;
-    try { walkNode(root); } finally { applying = false; }
+    try {
+      if (lang === 'en') walkNode(root, 'translate');
+      else walkNode(root, 'restore');
+    } finally { applying = false; }
   }
 
   // 把一个刚插入的节点翻成英文：元素走整棵子树，文本节点单独翻译。
@@ -301,13 +369,7 @@
       if (node.parentElement && node.parentElement.closest && node.parentElement.closest('[data-i18n-skip]')) return;
       translateTree(node);
     } else if (node.nodeType === 3) {
-      if (node.parentElement && node.parentElement.closest && node.parentElement.closest('[data-i18n-skip]')) return;
-      var v = node.nodeValue;
-      if (!v || !/\S/.test(v)) return;
-      currentNode = node;
-      var nv = t(v);
-      currentNode = null;
-      if (nv !== v) node.nodeValue = nv;
+      translateTextEl(node);
     }
   }
 
@@ -356,6 +418,7 @@
     lang: function () { return lang; },
     setLang: setLang,
     syncFromBackend: syncFromBackend,
+    // 按当前语言就地全量转换：英文→逐节点翻译并记录原文，中文→逐节点还原原文
     apply: function () { translateTree(document.body); },
     reload: function () { global.location.reload(); },
     // 动态拼接的计数/日期，避免把「年/月/周/条」当普通词替换

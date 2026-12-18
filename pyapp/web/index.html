@@ -146,18 +146,24 @@ body.is-max .rs-handle { display:none; }
 .nav-spacer { flex:1; }
 /* 收起态：菜单项保持原尺寸 172px，只由侧栏裁切，图标相对侧栏位置不动。
    展开/收起都沿用 12.5px 左内边距（不做过渡），图标中心始终在 33.5px，切换时
-   图标不会左右挪动。蓝底伪元素宽度收到 43px，正好落在可见内容区；徽标从右端
-   挪到图标右上角，数字以 font-size:0 淡出，DOM 不改动。 */
+   图标不会左右挪动。蓝底伪元素宽度收到 43px，正好落在可见内容区；数量徽章
+   在收起的宽度过渡进行中先隐藏，等缩回到位（.settled）后才以数字徽章显示在
+   待办图标右上角，只显示红色数字（不带圆点底色）。 */
 .nav.collapsed .nav-item { width:172px; }
 .nav.collapsed .nav-item::before { width:43px; }
 .nav-item .lbl { transition: opacity .16s; }
 .nav.collapsed .nav-item .lbl { opacity:0; }
-/* 43px 圆角块内图标(18px)水平居中：左边距 (43-18)/2=12.5px；徽标贴在图标右上角 */
-.nav.collapsed .nav-item .badge {
-  position:absolute; top:5px; left:26px; width:7px; height:7px;
-  padding:0; font-size:0; border-radius:50%; background:#E81123;
-  margin:0;
+.nav.collapsed .nav-item .badge { display:none; }
+.nav.collapsed.settled .nav-item .badge {
+  display:flex; position:absolute; top:2px; left:22px; margin:0;
+  height:14px; padding:0;
+  align-items:center; justify-content:flex-start;
+  font-size:10px; line-height:1; font-weight:700;
+  color:#E81123; background:none; border-radius:0; box-shadow:none;
 }
+.nav.collapsed.settled .nav-item.active .badge { color:#fff; }
+:root[data-theme="dark"] .nav.collapsed.settled .nav-item .badge { color:#FF7A82; }
+:root[data-theme="dark"] .nav.collapsed.settled .nav-item.active .badge { color:#fff; }
 .nav-toggle {
   display:flex; align-items:center; justify-content:center; flex:none;
   height:32px; margin-top:8px; border:none; background:transparent;
@@ -758,6 +764,17 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .data-status { font-size:12px; margin-top:8px; min-height:16px; word-break:break-all; }
 .data-status.ok { color:#1D9E75; }
 .data-status.err { color:#E24B4A; }
+/* 更新面板：更新内容（发布说明）与次级操作（忽略/恢复提醒） */
+.update-notes-wrap { margin-top:8px; background:var(--chip); border:1px solid var(--border);
+  border-radius:6px; padding:8px 10px; max-height:170px; overflow:auto; }
+.update-notes-title { font-size:12px; font-weight:600; color:var(--text2); margin-bottom:4px; }
+.update-notes { font-size:12px; line-height:1.65; color:var(--text2); white-space:pre-line;
+  word-break:break-word; }
+.update-extra { margin-top:8px; display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+.link-btn { border:none; background:none; padding:0; color:var(--accent); font-size:12px;
+  font-family:inherit; cursor:pointer; }
+.link-btn:hover { text-decoration:underline; }
+#confirmBody { white-space:pre-line; max-height:46vh; overflow:auto; }
 .toggle {
   width:44px;height:24px;border-radius:12px;background:rgba(128,128,128,.42);cursor:pointer;
   position:relative;transition:background .2s;flex:none;

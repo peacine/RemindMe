@@ -268,7 +268,9 @@ function esc(s) {
 }
 function linkify(s) {
   const raw = String(s ?? '');
-  const re = /(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
+  // URL 在空白、引号、中文标点或汉字处截断：否则「www.example.com/docs。以及后续」会把
+  // 后面的中文也吞进链接里（中文没有空格，正则的 [^\s] 会一路匹配下去）。
+  const re = /(https?:\/\/[^\s<>"'\u3000-\u303f\uff00-\uffef\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+|www\.[^\s<>"'\u3000-\u303f\uff00-\uffef\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+)/gi;
   let html = '', last = 0, m;
   while ((m = re.exec(raw)) !== null) {
     html += esc(raw.slice(last, m.index)).replace(/\n/g, '<br>');
@@ -330,6 +332,8 @@ window.showReminder = function (p) {
       'You have ' + p.count + (p.count === 1 ? ' reminder' : ' reminders') + ' to handle');
     $('meta').textContent = T('这些是唤醒或免打扰期间攒下的提醒',
       'Reminders collected while asleep or during Do Not Disturb');
+    // 汇总窗也要按目标语言重写 × 的提示，否则英文汇总窗会残留上一次中文的 title
+    $('close').title = T('关闭（1 小时后再提醒）', 'Close (remind again in 1 hour)');
     $('extra').innerHTML = '';
     $('mainBtns').classList.add('hidden');
     $('progress').classList.add('hidden');

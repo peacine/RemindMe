@@ -11,8 +11,11 @@ let state = {
   archiveNoteId: null,
   winSelects: {}, openWinSelect: null
 };
-// 「检查更新」拿到的候选版本，点「下载并安装」时直接复用，避免重复请求 GitHub
-let updatePending = null;
+// 「检查更新」/ 后台自动检查的最新状态（update_info 返回值），设置页更新面板据此绘制
+let updateInfoCache = null;
+let updateBusy = false;        // 正在手动/后台检查
+let updateDownloading = false; // 正在下载更新
+let lastUpdateToastVersion = '';
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({
@@ -24,8 +27,9 @@ function esc(s) {
 // 支持 http(s):// 和 www. 开头；点击时阻止冒泡，交给后端用系统默认浏览器打开。
 function linkify(s) {
   const raw = String(s ?? '');
-  // 先按 URL 切成片段，非 URL 片段 esc，URL 片段生成 <a>
-  const re = /(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi;
+  // 先按 URL 切成片段，非 URL 片段 esc，URL 片段生成 <a>；遇到中文标点/汉字就截断，
+  // 避免 URL 后面的中文（没有空格）被一起吞进链接
+  const re = /(https?:\/\/[^\s<>"'\u3000-\u303f\uff00-\uffef\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+|www\.[^\s<>"'\u3000-\u303f\uff00-\uffef\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+)/gi;
   let html = '', last = 0, m;
   while ((m = re.exec(raw)) !== null) {
     html += esc(raw.slice(last, m.index)).replace(/\n/g, '<br>');
@@ -59,6 +63,9 @@ function toast(title, msg, important) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
+// 设置项切换/修改后的统一反馈：所有设置改动都弹一次「保存成功」
+window.settingsSaved = () => toast('保存成功', '', true);
+
 // ---------- 主题 ----------
 // 偏好三档：system / light / dark；实际生效值放在 <html data-theme>，CSS 只认它。
 // 首屏已由 index.html 里的内联脚本按 localStorage 先定一次，这里负责和 settings.json 对齐。
@@ -80,18 +87,23 @@ window.setTheme = async (value) => {
   const p = value === 'dark' || value === 'light' ? value : 'system';
   await pywebview.api.set_setting('theme', p);
   applyTheme(p);
-  toast('主题', p === 'system' ? '已改为跟随系统' : p === 'dark' ? '已切换为深色' : '已切换为浅色', true);
+  settingsSaved();
 };
-// 语言以 settings.json 为准，切换后整页重载：所有静态标签和动态模板都会按新语言重新生成
+// 语言以 settings.json 为准；就地切换不整页 reload（避免整页闪白）：
+// 静态文案由 i18n 层按原文/译文双向还原，动态内容按新语言重新渲染当前页。
 window.setLanguage = async (value) => {
   const lang = value === 'en' ? 'en' : 'zh';
+  if (window.I18N && I18N.lang() === lang) { settingsSaved(); return; }
   try { await pywebview.api.set_setting('language', lang); } catch (e) {}
   window.I18N.setLang(lang);
-  // 整页重载后 state.page 会退回默认「待办」；记下当前页，重载后恢复，
-  // 让用户在设置页切语言时仍停留在设置页。sessionStorage 只作用于这次重载，
-  // 下次正常启动仍从待办页开始。
-  try { sessionStorage.setItem('remindme_restore_page', state.page); } catch (e) {}
-  window.I18N.reload();
+  // 页面标题由 JS 按当前页赋值（模板里是中文），先重置再交给 i18n 统一转换
+  const pt = $('pageTitle');
+  if (pt) pt.textContent = { todos: '待办', archive: '归档', settings: '设置' }[state.page] || '';
+  window.I18N.apply();
+  // 设置页切语言最常见：原地重绘设置页并保留滚动位置；其它页按新语言重渲染
+  if (state.page === 'settings') await renderSettings(true);
+  else render();
+  settingsSaved();
 };
 // 跟随系统时，Windows 切换深浅色要实时跟过去
 darkMq.addEventListener('change', () => {
@@ -122,11 +134,38 @@ window.setPage = (page) => {
 
 // ---------- 侧边栏折叠 ----------
 // 底部箭头按钮切换「全宽 ↔ 图标栏」：宽度交给 .nav.collapsed 的 CSS 过渡，
-// 文字由 .lbl 整块隐藏，徽标在收起态变成图标右上角的红点
-function applyNavCollapsed(collapsed) {
+// 文字由 .lbl 整块隐藏；数量徽章在收缩动画进行中隐藏，等宽过渡结束（.settled）
+// 后才以数字徽章显示在待办图标右上角；展开时立刻恢复成行内徽章。
+let navSettleTimer = 0;
+function settleNavBadge() {
+  const nav = $('nav');
+  if (!nav || !nav.classList.contains('collapsed')) return;
+  nav.classList.add('settled');
+}
+function onNavWidthEnd(e) {
+  const nav = e.currentTarget;
+  if (e.target !== nav || e.propertyName !== 'width') return;
+  nav.removeEventListener('transitionend', onNavWidthEnd);
+  clearTimeout(navSettleTimer);
+  settleNavBadge();
+}
+function applyNavCollapsed(collapsed, instant) {
   const nav = $('nav');
   if (!nav) return;
-  nav.classList.toggle('collapsed', !!collapsed);
+  const on = !!collapsed;
+  clearTimeout(navSettleTimer);
+  nav.removeEventListener('transitionend', onNavWidthEnd);
+  nav.classList.remove('settled');
+  nav.classList.toggle('collapsed', on);
+  if (on) {
+    if (instant) {
+      nav.classList.add('settled');
+    } else {
+      nav.addEventListener('transitionend', onNavWidthEnd);
+      // 兜底：窗口被隐藏或过渡未触发时，按过渡时长后再显示徽章
+      navSettleTimer = setTimeout(settleNavBadge, 280);
+    }
+  }
   const btn = $('navToggle');
   if (btn) {
     btn.textContent = collapsed ? '»' : '«';
@@ -1135,6 +1174,10 @@ function askConfirm(title, body, onOk, opts) {
   $('confirmBody').textContent = body;
   okBtn.textContent = opts.okText || '删除';
   okBtn.className = 'btn ' + (opts.danger === false ? 'primary' : 'danger-solid');
+  const cancelBtn = $('confirmCancel');
+  if (cancelBtn) cancelBtn.style.display = opts.hideCancel ? 'none' : '';
+  const cb = $('confirmBody');
+  if (opts.skipBody) cb.setAttribute('data-i18n-skip', ''); else cb.removeAttribute('data-i18n-skip');
   $('confirmOverlay').classList.add('show');
   okBtn.onclick = async () => {
     $('confirmOverlay').classList.remove('show');
@@ -1674,7 +1717,6 @@ async function renderSettings(keepScroll) {
   const themeValue = themeRaw || 'system';
   // 版本号来自后端的 version.py（与 exe 文件属性同源），取不到就只显示名字
   const appVersion = String(appVersionRaw || '').trim();
-  const aboutName = appVersion ? 'RemindMe v' + appVersion : 'RemindMe';
   const hasBackup = !!(updateInfoRaw && updateInfoRaw.has_backup);
   const bkKeep = backupInfo.keep || 30;
   // 后端已经返回了备份时间/份数，之前只在界面上显示了开关和目录，这里补上
@@ -1802,93 +1844,244 @@ async function renderSettings(keepScroll) {
       <div id="dataStatus" class="data-status"></div>
     </div>
     <div class="section">
-      <h3>程序更新</h3>
+      <h3>关于</h3>
+      <div class="path">RemindMe · 数据只存在本机，不联网上传<br>数据文件：${esc(path)}</div>
+      <div class="set-row">
+        <div class="info"><div class="t">自动检查更新</div><div class="d">启动时和每隔几小时自动检查新版本，发现后会提醒你，不会自动安装</div></div>
+        <button type="button" class="toggle ${updateInfoRaw && updateInfoRaw.auto_check === false ? '' : 'on'}" id="autoUpdateToggle" role="switch" aria-checked="${updateInfoRaw && updateInfoRaw.auto_check === false ? 'false' : 'true'}" aria-label="自动检查更新" onclick="toggleAutoUpdateCheck(this)"></button>
+      </div>
       <div class="set-row">
         <div class="info">
           <div class="t">检查 GitHub 上的新版本</div>
           <div class="d" id="updateDesc">当前版本 v${esc(appVersion)} · 更新只替换程序，待办数据保持不变</div>
           <div id="updateStatus" class="data-status"></div>
+          <div id="updateNotesWrap" class="update-notes-wrap" style="display:none">
+            <div class="update-notes-title">更新内容</div>
+            <div id="updateNotes" class="update-notes" data-i18n-skip></div>
+          </div>
+          <div id="updateExtra" class="update-extra" style="display:none">
+            <button type="button" class="link-btn" id="dismissUpdateBtn" onclick="dismissUpdate()">忽略此版本</button>
+            <button type="button" class="link-btn" id="restoreUpdateBtn" onclick="restoreUpdateNotice()">恢复提醒</button>
+          </div>
         </div>
         <div class="row-actions">
           <button class="btn" id="checkUpdateBtn" onclick="checkUpdate()">检查更新</button>
-          <button class="btn" id="installUpdateBtn" style="display:none" onclick="installUpdate()">下载并安装</button>
+          <button class="btn primary" id="installUpdateBtn" style="display:none" onclick="installUpdate()">立即更新</button>
           <button class="btn" id="rollbackBtn" style="display:${hasBackup?'':'none'}" onclick="rollbackUpdate()">回退版本</button>
         </div>
       </div>
     </div>
-    <div class="section">
-      <h3>关于</h3>
-      <div class="path">${esc(aboutName)} · 数据只存在本机，不联网上传<br>数据文件：${esc(path)}</div>
-    </div>
   </div>`;
   if (keepTop) scroller.scrollTop = keepTop;
+  paintUpdatePanel(updateInfoRaw);
+  // 英文界面下设置页是整块 innerHTML 重建的，立刻同步翻译一次，避免出现一帧中文
+  if (window.I18N && I18N.lang() === 'en') window.I18N.apply();
 }
 
-// ---------- 手动更新 ----------
+// ---------- 手动更新 / 自动版本检测 ----------
 // GitHub Releases 上找新版 → 用户确认 → 下载校验 → 独立更新器替换并重启；
 // 替换失败由更新器自动把 .bak_ 备份换回去，结果在下一次启动时提示。
-window.checkUpdate = async () => {
-  const btn = $('checkUpdateBtn');
-  const desc = $('updateDesc');
-  if (!btn || btn.disabled) return;
-  btn.disabled = true;
-  btn.textContent = '检查中…';
-  if (desc) desc.textContent = '正在检查最新版本';
-  let r;
-  try { r = await pywebview.api.check_update(); }
-  catch (e) { r = { ok: false, error: String(e) }; }
-  btn.disabled = false;
-  btn.textContent = '检查更新';
-  updatePending = null;
-  const installBtn = $('installUpdateBtn');
-  if (!r.ok) {
-    if (desc) desc.textContent = r.error || '检查更新失败';
-    toast('检查更新失败', r.error || '', true);
+// 更新面板绘制：参考 Tools3000 的「关于 → 更新」状态机
+// （检查中 / 已是最新 / 发现新版本 / 已忽略该版本 / 检查失败），按钮随状态切换。
+function paintUpdatePanel(info) {
+  _paintUpdatePanel(info);
+  // 面板文案是 JS 动态写入的中文，英文界面下写完立刻就地翻译
+  if (window.I18N && I18N.lang() === 'en') window.I18N.apply();
+}
+
+function _paintUpdatePanel(info) {
+  if (!info) return;
+  updateInfoCache = info;
+  const desc = $('updateDesc'), status = $('updateStatus');
+  if (!desc || !status) return; // 当前不在设置页
+  const st = (info && info.state) || { status: 'idle' };
+  const res = (st.result && st.result.ok) ? st.result : null;
+  const btnCheck = $('checkUpdateBtn'), btnInstall = $('installUpdateBtn'), btnRollback = $('rollbackBtn');
+  const btnDismiss = $('dismissUpdateBtn'), btnRestore = $('restoreUpdateBtn');
+  const notesWrap = $('updateNotesWrap'), notes = $('updateNotes'), extra = $('updateExtra');
+  const autoToggle = $('autoUpdateToggle');
+  const show = (el, on) => { if (el) el.style.display = on ? '' : 'none'; };
+
+  if (autoToggle) {
+    const on = info.auto_check !== false;
+    autoToggle.classList.toggle('on', on);
+    autoToggle.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+  if (btnRollback) btnRollback.style.display = info.has_backup ? '' : 'none';
+  // 下载流程自己更新状态文案，期间不要覆盖面板
+  if (updateDownloading) return;
+  desc.textContent = '当前版本 v' + (info.current || '') + ' · 更新只替换程序，待办数据保持不变';
+  status.className = 'data-status';
+  status.textContent = '';
+  show(btnInstall, false);
+  show(notesWrap, false);
+  show(extra, false);
+  show(btnDismiss, false);
+  show(btnRestore, false);
+
+  const dismissed = String(info.dismissed || '');
+  const checking = updateBusy || st.status === 'checking';
+  if (checking) {
+    status.textContent = '正在检查最新版本…';
+    if (btnCheck) { btnCheck.disabled = true; btnCheck.textContent = '检查中…'; }
     return;
   }
-  const cachedTag = r.cached ? (window.I18N && I18N.lang() === 'en'
-    ? ' (last checked result; live check unavailable)'
-    : '（暂时无法在线检查，显示上次结果）') : '';
-  if (r.available) {
-    updatePending = r;
-    if (desc) desc.textContent = '发现新版本 v' + r.latest + '（当前 v' + r.current + '）' + cachedTag;
-    if (installBtn) installBtn.style.display = '';
-  } else {
-    if (desc) desc.textContent = '已经是最新版本 v' + r.current + cachedTag;
-    if (installBtn) installBtn.style.display = 'none';
+  if (btnCheck) { btnCheck.disabled = false; btnCheck.textContent = '检查更新'; }
+
+  if (st.status === 'error') {
+    status.className = 'data-status err';
+    status.textContent = st.error || '检查更新失败';
+    return;
+  }
+  if (res) {
+    const cachedTag = res.cached ? '（暂时无法在线检查，显示上次结果）' : '';
+    if (res.available) {
+      const skipped = dismissed === String(res.latest || '');
+      status.className = 'data-status ok';
+      const cur = res.current || info.current || '';
+      status.textContent = '发现新版本 v' + res.latest + ' · 当前 v' + cur
+        + (skipped ? ' · 已忽略该版本提醒' : '') + cachedTag;
+      show(btnInstall, true);
+      if (btnInstall) btnInstall.disabled = false;
+      const noteText = String(res.notes || '').trim();
+      if (notes && notesWrap) {
+        notes.textContent = noteText;
+        show(notesWrap, !!noteText);
+      }
+      show(extra, true);
+      show(btnDismiss, !skipped);
+      show(btnRestore, skipped);
+      return;
+    }
+    status.className = 'data-status ok';
+    status.textContent = '已是最新版本' + cachedTag;
+    return;
+  }
+  // 尚未检查（空闲）：不显示额外文字，等自动检查/手动检查填充
+}
+
+window.toggleAutoUpdateCheck = async (el) => {
+  const on = !el.classList.contains('on');
+  let v = on;
+  try { v = await pywebview.api.set_auto_check_update(on); } catch (e) {}
+  el.classList.toggle('on', !!v);
+  el.setAttribute('aria-checked', v ? 'true' : 'false');
+  settingsSaved();
+  if (v && state.page === 'settings') {
+    // 后端会立刻后台补查一次，并在结果出来时调用 onUpdateChecked 刷新面板
+    const info = updateInfoCache;
+    if (info) { info.state = { status: 'checking', result: null, error: '', at: Date.now() / 1000 }; updateBusy = false; paintUpdatePanel(info); }
   }
 };
+
+window.checkUpdate = async () => {
+  if (updateBusy) return;
+  updateBusy = true;
+  try {
+    if (!$('updateStatus')) return;
+    let info = updateInfoCache;
+    if (!info) { try { info = await pywebview.api.update_info(); } catch (e) {} }
+    if (info) paintUpdatePanel(info);
+    let r;
+    try { r = await pywebview.api.check_update(); }
+    catch (e) { r = { ok: false, error: String(e) }; }
+    updateBusy = false;
+    try { const fresh = await pywebview.api.update_info(); if (fresh) info = fresh; } catch (e) {}
+    updateInfoCache = info;
+    if (r && r.ok && r.available) lastUpdateToastVersion = String(r.latest || '');
+    if (state.page === 'settings') paintUpdatePanel(info);
+    if (!r || !r.ok) toast('检查更新失败', (r && r.error) || '', true);
+  } finally {
+    updateBusy = false;
+  }
+};
+
+// 后台自动检查完成后由后端调用：刷新设置页状态，窗口可见且发现新版本时弹一条轻提示
+window.onUpdateChecked = async (announce) => {
+  if (!window.pywebview || !pywebview.api) return;
+  let info;
+  try { info = await pywebview.api.update_info(); } catch (e) { return; }
+  updateInfoCache = info;
+  if (state.page === 'settings') paintUpdatePanel(info);
+  const res = info.state && info.state.result;
+  if (res && res.ok && res.available && String(info.dismissed || '') !== String(res.latest || '')) {
+    if (lastUpdateToastVersion !== String(res.latest)) {
+      lastUpdateToastVersion = String(res.latest);
+      toast('发现新版本 ' + 'v' + res.latest, '打开设置页即可下载更新', !!announce);
+    }
+  }
+};
+
 window.installUpdate = async () => {
-  if (!updatePending) await window.checkUpdate();
-  if (!updatePending || !updatePending.available) return;
+  let info = updateInfoCache;
+  let res = info && info.state && info.state.result;
+  if (!res || !res.available) {
+    await window.checkUpdate();
+    info = updateInfoCache;
+    res = info && info.state && info.state.result;
+  }
+  if (!res || !res.available) return;
   askConfirm('下载并安装', '下载后会自动替换程序并重启；如果新版本无法启动会自动回退。继续吗？', async () => {
-    const desc = $('updateDesc');
-    const status = $('updateStatus');
-    if (status) { status.className = 'data-status'; status.textContent = ''; }
+    const desc = $('updateDesc'), status = $('updateStatus');
+    const btnCheck = $('checkUpdateBtn'), btnInstall = $('installUpdateBtn');
+    updateDownloading = true;
+    if (status) { status.className = 'data-status'; status.textContent = '下载中 0%'; }
+    if (btnCheck) btnCheck.disabled = true;
+    if (btnInstall) btnInstall.disabled = true;
     const timer = setInterval(async () => {
       try {
         const p = await pywebview.api.update_progress();
         if (status && p && p.percent >= 0) status.textContent = '下载中 ' + p.percent + '%';
       } catch (e) {}
-    }, 600);
+    }, 400);
     let r;
     try { r = await pywebview.api.install_update(); }
     catch (e) { r = { ok: false, error: String(e) }; }
     clearInterval(timer);
+    updateDownloading = false;
     if (!r.ok) {
       if (status) { status.className = 'data-status err'; status.textContent = r.error || ''; }
+      if (btnCheck) btnCheck.disabled = false;
+      if (btnInstall) btnInstall.disabled = false;
       toast('下载失败', r.error || '', true);
       return;
     }
     if (status) { status.className = 'data-status ok'; status.textContent = r.msg || ''; }
     if (desc) desc.textContent = '更新准备就绪，即将重启…';
-    const check = $('checkUpdateBtn'), install = $('installUpdateBtn');
-    if (check) check.disabled = true;
-    if (install) install.disabled = true;
+    if (btnCheck) btnCheck.disabled = true;
+    if (btnInstall) btnInstall.disabled = true;
     // 等界面把状态画出来再退出；更新器会在进程退出后接管文件替换
     setTimeout(() => { pywebview.api.quit_for_update().catch(() => {}); }, 1200);
   }, { okText: '下载并安装', danger: false });
 };
+
+window.dismissUpdate = async () => {
+  const res = updateInfoCache && updateInfoCache.state && updateInfoCache.state.result;
+  const ver = res && res.latest;
+  if (!ver) return;
+  try { await pywebview.api.dismiss_update(ver); } catch (e) {}
+  try {
+    const info = await pywebview.api.update_info();
+    if (info) { updateInfoCache = info; if (state.page === 'settings') paintUpdatePanel(info); }
+  } catch (e) {}
+  toast('已忽略该版本的更新提醒', '', true);
+};
+
+window.restoreUpdateNotice = async () => {
+  try { await pywebview.api.restore_update_notice(); } catch (e) {}
+  toast('已恢复更新提醒，正在重新检查最新版本', '', true);
+  await window.checkUpdate();
+};
+
+window.consumeWhatsNew = async () => {
+  let r;
+  try { r = await pywebview.api.consume_whats_new(); } catch (e) { return; }
+  if (!r || !r.ok) return;
+  const title = '已更新到 v' + r.version;
+  const body = String(r.notes || '').trim() || '新版本已安装。';
+  askConfirm(title, body, async () => {}, { okText: '知道了', danger: false, hideCancel: true, skipBody: true });
+};
+
 window.rollbackUpdate = () => {
   askConfirm('回退版本', '会恢复到上一个版本并重启，确定吗？', async () => {
     let r;
@@ -1959,13 +2152,15 @@ window.toggleAutostart = async (el) => {
   const on = await pywebview.api.toggle_autostart();
   el.classList.toggle('on', on);
   el.setAttribute('aria-checked', on ? 'true' : 'false');
-  toast('开机自启', on ? '已开启' : '已关闭');
+  settingsSaved();
 };
 window.setCloseAction = async (value) => {
   await pywebview.api.set_setting('close_action', value);
+  settingsSaved();
 };
 window.setRemindStay = async (value) => {
   await pywebview.api.set_setting('remind_stay', value);
+  settingsSaved();
 };
 // 免打扰时段：开关切换时把当前两个时间一起存；时间选择器改完自动保存
 window.toggleDnd = async (el) => {
@@ -1974,11 +2169,13 @@ window.toggleDnd = async (el) => {
   el.classList.toggle('on', on);
   el.setAttribute('aria-checked', on ? 'true' : 'false');
   $('dndTimes').style.display = on ? 'flex' : 'none';
+  settingsSaved();
 };
 window.saveDndTimes = async () => {
   const box = $('dndTimes');
   if (!box || box.style.display === 'none') return;
   await pywebview.api.set_dnd(true, $('dndStart').value, $('dndEnd').value);
+  settingsSaved();
 };
 $('content').addEventListener('change', e => {
   if (e.target.id === 'dndStart' || e.target.id === 'dndEnd') window.saveDndTimes();
@@ -1999,18 +2196,20 @@ window.toggleAutoBackup = async (el) => {
   if (row) row.style.display = on ? '' : 'none';
   const irow = $('backupKeepRow');
   if (irow) irow.style.display = on ? '' : 'none';
-  renderSettings(true);
+  await renderSettings(true);
+  settingsSaved();
 };
 window.setBackupKeep = async (value) => {
-  const days = await pywebview.api.set_backup_keep(value);
-  toast('备份保留', '最多保留 ' + backupKeepLabel(days) + '内的备份', true);
-  renderSettings(true);
+  await pywebview.api.set_backup_keep(value);
+  await renderSettings(true);
+  settingsSaved();
 };
 window.chooseBackupDir = async () => {
   const dir = await pywebview.api.choose_backup_dir();
   if (!dir) return;
   await pywebview.api.set_backup_dir(dir);
-  renderSettings(true);
+  await renderSettings(true);
+  settingsSaved();
 };
 window.openBackupDir = async () => {
   // 入口已从设置页移除（备份目录只留「更改」），保留函数方便以后从别处调用
@@ -2085,13 +2284,15 @@ window.tbDoubleClick = (e) => {
 window.addEventListener('pywebviewready', async () => {
   // settings.json 才是偏好的准绳：先把主题对齐，再渲染第一屏
   try { applyTheme(await pywebview.api.get_setting('theme') || 'system'); } catch (e) {}
-  try { applyNavCollapsed(await pywebview.api.get_setting('nav_collapsed')); } catch (e) {}
+  try { applyNavCollapsed(await pywebview.api.get_setting('nav_collapsed'), true); } catch (e) {}
   // 首屏用 localStorage 抢先定语言，这里和 settings.json 对齐；不一致就重载一次全量纠正
   try { window.I18N.syncFromBackend(await pywebview.api.get_setting('language')); } catch (e) {}
   render();
   syncMaxFromWindow();
   // 更新器是在上一个进程退出后干活的，结果只能在新进程启动后读一次
   consumeUpdateResult();
+  // 升级到新版本后首次启动：弹一次「更新内容」
+  setTimeout(() => { consumeWhatsNew(); }, 450);
 });
 // 语言切换触发的重载：恢复切换前所在页面。
 // 用 sessionStorage 的一次性标记，避免影响正常启动（正常启动无标记，仍是待办页）。
