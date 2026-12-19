@@ -1866,7 +1866,7 @@ async function renderSettings(keepScroll) {
         </div>
         <div class="row-actions">
           <button class="btn" id="checkUpdateBtn" onclick="checkUpdate()">检查更新</button>
-          <button class="btn primary" id="installUpdateBtn" style="display:none" onclick="installUpdate()">立即更新</button>
+          <button class="btn primary" id="installUpdateBtn" style="display:none" onclick="installUpdate()">下载并重启</button>
           <button class="btn" id="rollbackBtn" style="display:${hasBackup?'':'none'}" onclick="rollbackUpdate()">回退版本</button>
         </div>
       </div>
@@ -1880,7 +1880,7 @@ async function renderSettings(keepScroll) {
 
 // ---------- 手动更新 / 自动版本检测 ----------
 // GitHub Releases 上找新版 → 用户确认 → 下载校验 → 独立更新器替换并重启；
-// 替换失败由更新器自动把 .bak_ 备份换回去，结果在下一次启动时提示。
+// 替换失败由更新器自动把旧版备份换回去，结果在下一次启动时提示。
 // 更新面板绘制：参考 Tools3000 的「关于 → 更新」状态机
 // （检查中 / 已是最新 / 发现新版本 / 已忽略该版本 / 检查失败），按钮随状态切换。
 function paintUpdatePanel(info) {
@@ -2021,7 +2021,7 @@ window.installUpdate = async () => {
     res = info && info.state && info.state.result;
   }
   if (!res || !res.available) return;
-  askConfirm('下载并安装', '下载后会自动替换程序并重启；如果新版本无法启动会自动回退。继续吗？', async () => {
+  askConfirm('下载并重启', '下载后会自动替换程序并重启；如果新版本无法启动会自动回退。继续吗？', async () => {
     const desc = $('updateDesc'), status = $('updateStatus');
     const btnCheck = $('checkUpdateBtn'), btnInstall = $('installUpdateBtn');
     updateDownloading = true;
@@ -2052,7 +2052,7 @@ window.installUpdate = async () => {
     if (btnInstall) btnInstall.disabled = true;
     // 等界面把状态画出来再退出；更新器会在进程退出后接管文件替换
     setTimeout(() => { pywebview.api.quit_for_update().catch(() => {}); }, 1200);
-  }, { okText: '下载并安装', danger: false });
+  }, { okText: '下载并重启', danger: false });
 };
 
 window.dismissUpdate = async () => {

@@ -147,23 +147,24 @@ body.is-max .rs-handle { display:none; }
 /* 收起态：菜单项保持原尺寸 172px，只由侧栏裁切，图标相对侧栏位置不动。
    展开/收起都沿用 12.5px 左内边距（不做过渡），图标中心始终在 33.5px，切换时
    图标不会左右挪动。蓝底伪元素宽度收到 43px，正好落在可见内容区；数量徽章
-   在收起的宽度过渡进行中先隐藏，等缩回到位（.settled）后才以数字徽章显示在
-   待办图标右上角，只显示红色数字（不带圆点底色）。 */
+   在收起的宽度过渡进行中先隐藏，等缩回到位（.settled）后才显示：类似 iOS /
+   微信图标未读角标的布局，实心蓝色圆形小标签（多位数自动拉成胶囊）骑在底块
+   右上角，圆心压在角上、一半探出底块，白色数字；内侧靠白色描边与任何底色
+   （浅灰侧栏 / 灰 hover / 蓝选中）分隔，外加轻投影保证清晰。未选中且不 hover
+   时图标不带常驻底块。 */
 .nav.collapsed .nav-item { width:172px; }
 .nav.collapsed .nav-item::before { width:43px; }
 .nav-item .lbl { transition: opacity .16s; }
 .nav.collapsed .nav-item .lbl { opacity:0; }
 .nav.collapsed .nav-item .badge { display:none; }
 .nav.collapsed.settled .nav-item .badge {
-  display:flex; position:absolute; top:2px; left:22px; margin:0;
-  height:14px; padding:0;
-  align-items:center; justify-content:flex-start;
-  font-size:10px; line-height:1; font-weight:700;
-  color:#E81123; background:none; border-radius:0; box-shadow:none;
+  display:flex; position:absolute; top:-8px; left:43px; transform:translateX(-50%); margin:0;
+  box-sizing:border-box; min-width:16px; height:16px; padding:0 4px;
+  align-items:center; justify-content:center;
+  font-size:10px; line-height:1; font-weight:700; letter-spacing:-.1px;
+  color:#fff; background:var(--accent); border-radius:8px;
+  box-shadow:0 0 0 1.5px #fff, 0 2px 5px rgba(0,0,0,.25);
 }
-.nav.collapsed.settled .nav-item.active .badge { color:#fff; }
-:root[data-theme="dark"] .nav.collapsed.settled .nav-item .badge { color:#FF7A82; }
-:root[data-theme="dark"] .nav.collapsed.settled .nav-item.active .badge { color:#fff; }
 .nav-toggle {
   display:flex; align-items:center; justify-content:center; flex:none;
   height:32px; margin-top:8px; border:none; background:transparent;

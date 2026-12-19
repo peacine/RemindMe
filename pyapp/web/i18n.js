@@ -149,7 +149,7 @@
     '检查 GitHub 上的新版本': 'Check GitHub for a newer version',
     '更新只替换程序，待办数据保持不变': 'Only the app is replaced; your to-dos stay untouched',
     '检查更新': 'Check for updates',
-    '检查中…': 'Checking…', '下载并安装': 'Download & install',
+    '检查中…': 'Checking…', '下载并重启': 'Download & restart',
     '回退版本': 'Roll back', '当前版本 ': 'Current version ',
     '发现新版本 ': 'New version ', '（当前 v': ' (current v',
     '正在检查最新版本': 'Checking for the latest version',
@@ -206,7 +206,6 @@
     '自动检查更新': 'Check for updates automatically',
     '启动时和每隔几小时自动检查新版本，发现后会提醒你，不会自动安装':
       'Checks for new versions on startup and every few hours, notifies you, and never installs automatically',
-    '立即更新': 'Update now',
     '忽略此版本': 'Skip this version',
     '恢复提醒': 'Notify me again',
     '正在检查最新版本…': 'Checking for the latest version…',

@@ -379,6 +379,7 @@ def update_msg(kind):
         "no_asset": "No RemindMe.exe was found in the latest release",
         "no_update": "Already up to date",
         "download": "Could not download the update: ",
+        "updater": "Could not start the updater. Please try again.",
         "incomplete": "The downloaded file is incomplete",
         "corrupt": "The downloaded file is not a valid executable",
         "checksum": "The downloaded file failed checksum verification",
@@ -403,6 +404,7 @@ def update_msg(kind):
         "no_asset": "最新版本里没有找到 RemindMe.exe",
         "no_update": "已经是最新版本",
         "download": "下载更新失败：",
+        "updater": "更新器启动失败，请重试",
         "incomplete": "下载的文件不完整",
         "corrupt": "下载的文件不是有效的程序",
         "checksum": "下载的文件校验失败",
@@ -473,10 +475,37 @@ def _update_exe_path():
 
 
 def _exe_backups(exe):
+    """旧版备份列表（新的在前）。
+
+    新版更新时旧 exe 会改名为带版本号的副本（如 RemindMe_v0.1.6.exe），
+    同时兼容早期遗留的 RemindMe.exe.bak_* 命名。
+    """
     if not exe:
         return []
-    pattern = os.path.join(os.path.dirname(exe), os.path.basename(exe) + ".bak_*")
-    return sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    folder = os.path.dirname(exe)
+    base = os.path.basename(exe)
+    stem, ext = os.path.splitext(base)
+    found = set(glob.glob(os.path.join(folder, base + ".bak_*")))
+    name_re = re.compile(r"^%s_v\d+(?:\.\d+)*%s$" % (re.escape(stem), re.escape(ext)), re.IGNORECASE)
+    try:
+        for name in os.listdir(folder):
+            if name_re.match(name):
+                found.add(os.path.join(folder, name))
+    except OSError:
+        pass
+    return sorted((p for p in found if os.path.isfile(p)),
+                  key=os.path.getmtime, reverse=True)
+
+
+def _versioned_backup_path(exe, version):
+    """旧版 exe 的版本化备份路径，例如 RemindMe_v0.1.6.exe。"""
+    folder = os.path.dirname(exe)
+    stem, ext = os.path.splitext(os.path.basename(exe))
+    v = str(version or "").strip()
+    if v[:1].lower() == "v":
+        v = v[1:]
+    v = re.sub(r"[^0-9A-Za-z._-]", "", v) or "old"
+    return os.path.join(folder, "%s_v%s%s" % (stem, v, ext))
 
 
 def update_info():
@@ -613,7 +642,7 @@ def _cached_result(info):
 
 
 def _check_update_impl():
-    """查询最新 Release；返回结构固定，界面据此决定是否显示「下载并安装」。"""
+    """查询最新 Release；返回结构固定，界面据此决定是否显示「下载并重启」。"""
     info = update_info()
     if not info["ok"]:
         return {"ok": False, "error": update_msg("dev_only")}
@@ -894,13 +923,66 @@ try {
     return path
 
 
+def _ps_exe_path():
+    """Windows 自带 PowerShell 的绝对路径（不依赖 PATH 查找）。"""
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    cand = os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return cand if os.path.isfile(cand) else "powershell.exe"
+
+
 def _start_updater(script):
     _log("启动更新器：%s" % script)
-    subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
-         "Bypass", "-WindowStyle", "Hidden", "-File", script],
-        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
-        close_fds=True)
+    return _start_updater_impl(script)
+
+
+def _start_updater_impl(script):
+    # 不能用 DETACHED_PROCESS：在没有控制台的 detached 进程里，powershell.exe
+    # 会直接以退出码 0 结束，脚本一行也不执行（更新停在 pending、程序也不重启）。
+    # 用 CREATE_NO_WINDOW 不弹控制台窗口，脚本在后台正常执行。
+    try:
+        os.makedirs(UPDATE_DIR, exist_ok=True)
+    except Exception:
+        pass
+    log_path = os.path.join(UPDATE_DIR, "updater.log")
+    ps = _ps_exe_path()
+    log_f = open(log_path, "wb")
+    try:
+        p = subprocess.Popen(
+            [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+             "Bypass", "-WindowStyle", "Hidden", "-File", script],
+            stdin=subprocess.DEVNULL, stdout=log_f, stderr=log_f,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            close_fds=True)
+    finally:
+        log_f.close()
+    _log("更新器进程已启动：pid=%s exe=%s" % (p.pid, ps))
+    return p
+
+
+def _peek_update_status():
+    """读取更新状态文件但不消费它（用于确认更新器是否已经真正跑起来）。"""
+    try:
+        with open(UPDATE_STATUS, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _wait_updater_running(proc, timeout=8.0):
+    """等更新器写下 running 状态；没起来就返回 False，避免客户端误以为在更新。"""
+    if proc is None:
+        return False
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _peek_update_status().get("state") == "running":
+            return True
+        code = proc.poll()
+        if code is not None:
+            _log("更新器提前退出：code=%s" % code)
+            return False
+        time.sleep(0.1)
+    return False
 
 
 def install_update():
@@ -917,32 +999,38 @@ def install_update():
         _log("下载更新异常：%s" % e)
         key = str(e) if str(e) in ("incomplete", "corrupt", "checksum") else "download"
         return {"ok": False, "error": update_msg(key)}
-    # 备份最多留 5 份，避免 exe 旁边无限堆积
-    for old in _exe_backups(exe)[5:]:
+    # 旧版保留为带版本号的文件（如 RemindMe_v0.1.6.exe），新版仍叫 RemindMe.exe
+    backup = _versioned_backup_path(exe, APP_VERSION)
+    # 备份最多留 5 份（含即将生成的这一份），避免 exe 旁边无限堆积
+    others = [p for p in _exe_backups(exe)
+              if os.path.abspath(p) != os.path.abspath(backup)]
+    for old in others[4:]:
         try:
             os.remove(old)
         except Exception:
             pass
-    backup = "%s.bak_%s" % (exe, datetime.now().strftime("%Y%m%d_%H%M%S"))
     script = _make_update_script("install", exe, new_file, backup, r["latest"])
     _write_update_status("install", "pending", "", r["latest"], backup)
+    try:
+        proc = _start_updater(script)
+    except Exception as e:
+        _log("启动更新器失败：%s" % e)
+        return {"ok": False, "error": update_msg("download") + str(e)}
+    if not _wait_updater_running(proc):
+        _log("更新器未能启动：8 秒内没有进入 running 状态")
+        return {"ok": False, "error": update_msg("updater")}
     # 新版本起来后弹一次「更新内容」；版本号对不上时自动忽略（例如回退到旧版）
     try:
         update_settings(lambda s: s.__setitem__(
             "pending_whats_new", {"version": str(r["latest"]), "notes": str(r.get("notes") or "")}))
     except Exception as e:
         _log("保存更新内容失败：%s" % e)
-    try:
-        _start_updater(script)
-    except Exception as e:
-        _log("启动更新器失败：%s" % e)
-        return {"ok": False, "error": update_msg("download") + str(e)}
     return {"ok": True, "started": True, "version": r["latest"],
             "msg": update_msg("started")}
 
 
 def rollback_update():
-    """回退到最近一份 .bak_ 备份；同样交给更新器，完成后自动重启。"""
+    """回退到最近一份旧版备份（RemindMe_v旧版本.exe）；完成后自动重启。"""
     exe = _update_exe_path()
     if not exe:
         return {"ok": False, "error": update_msg("dev_only")}
@@ -953,10 +1041,13 @@ def rollback_update():
     script = _make_update_script("rollback", exe, "", backup, "")
     _write_update_status("rollback", "pending", "", "", backup)
     try:
-        _start_updater(script)
+        proc = _start_updater(script)
     except Exception as e:
         _log("启动回退器失败：%s" % e)
         return {"ok": False, "error": update_msg("rollback_failed") + str(e)}
+    if not _wait_updater_running(proc):
+        _log("回退器未能启动：8 秒内没有进入 running 状态")
+        return {"ok": False, "error": update_msg("rollback_failed") + update_msg("updater")}
     return {"ok": True, "started": True, "msg": update_msg("rollback_started")}
 
 
