@@ -46,6 +46,14 @@
     '时间（开始 → 结束）': 'Time (start → end)',
     '选择日期': 'Pick a date', '不重复': 'No repeat',
     '每天': 'Daily', '每周': 'Weekly', '每月': 'Monthly', '准点': 'On time',
+    // 重复配置区（动态渲染）
+    '开始': 'Start', '结束': 'End', '至': 'to',
+    '每天在该时间段重复，完成后自动生成下一天。':
+      'Repeats daily in this time range; completing creates the next day.',
+    '每周从开始周几到结束周几重复，完成后自动生成下一周。':
+      'Repeats weekly from the start day to the end day; completing creates the next week.',
+    '每月这些日期重复，完成后自动生成下个月（日期超出当月天数时取月末）。':
+      'Repeats monthly on these dates; completing creates the next month (dates beyond the month end are clamped).',
     '周一': 'Mon', '周二': 'Tue', '周三': 'Wed', '周四': 'Thu',
     '周五': 'Fri', '周六': 'Sat', '周日': 'Sun',
     '完成情况': 'Completion note', '完成情况（可选）': 'Completion note (optional)',
@@ -180,6 +188,10 @@
     '已保存': 'Saved', '未设置': 'Not set', '恢复': 'Restore',
     '删除选中': 'Delete selected',
     '完成失败': 'Could not complete', '完成失败：': 'Could not complete: ',
+    '恢复失败': 'Restore failed',
+    '该重复待办已有未完成的一期，无需恢复；请在待办列表中处理现有那条。':
+      'This repeating to-do already has an open occurrence. Handle the existing one in the to-do list instead.',
+    '不能恢复当前正在使用的数据库文件': 'Cannot restore the database file currently in use',
     '待办已移入归档': 'Moved to archive',
     '已推迟 ': 'Snoozed ', '已催办 ': 'Reminded ', ' 次': ' times',
     '今天没有待办': 'No to-dos today', '本周没有待办': 'No to-dos this week',

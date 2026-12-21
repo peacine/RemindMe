@@ -134,38 +134,11 @@ window.setPage = (page) => {
 
 // ---------- 侧边栏折叠 ----------
 // 底部箭头按钮切换「全宽 ↔ 图标栏」：宽度交给 .nav.collapsed 的 CSS 过渡，
-// 文字由 .lbl 整块隐藏；数量徽章在收缩动画进行中隐藏，等宽过渡结束（.settled）
-// 后才以数字徽章显示在待办图标右上角；展开时立刻恢复成行内徽章。
-let navSettleTimer = 0;
-function settleNavBadge() {
-  const nav = $('nav');
-  if (!nav || !nav.classList.contains('collapsed')) return;
-  nav.classList.add('settled');
-}
-function onNavWidthEnd(e) {
-  const nav = e.currentTarget;
-  if (e.target !== nav || e.propertyName !== 'width') return;
-  nav.removeEventListener('transitionend', onNavWidthEnd);
-  clearTimeout(navSettleTimer);
-  settleNavBadge();
-}
-function applyNavCollapsed(collapsed, instant) {
+// 文字由 .lbl 整块隐藏；待办数量徽章只在展开时显示，收起后不显示数量。
+function applyNavCollapsed(collapsed) {
   const nav = $('nav');
   if (!nav) return;
-  const on = !!collapsed;
-  clearTimeout(navSettleTimer);
-  nav.removeEventListener('transitionend', onNavWidthEnd);
-  nav.classList.remove('settled');
-  nav.classList.toggle('collapsed', on);
-  if (on) {
-    if (instant) {
-      nav.classList.add('settled');
-    } else {
-      nav.addEventListener('transitionend', onNavWidthEnd);
-      // 兜底：窗口被隐藏或过渡未触发时，按过渡时长后再显示徽章
-      navSettleTimer = setTimeout(settleNavBadge, 280);
-    }
-  }
+  nav.classList.toggle('collapsed', !!collapsed);
   const btn = $('navToggle');
   if (btn) {
     btn.textContent = collapsed ? '»' : '«';
@@ -370,6 +343,14 @@ async function renderArchiveTree(seq) {
   const allYears = collectYears(all);
   const years = searching ? collectYears(items) : allYears;
   at.visibleIds = items.map(t => t.id);
+  // 搜索条件变化后，先前勾选但已被过滤隐藏的记录要移出选择集：
+  // 否则「搜 A 勾选 → 改搜 B → 删除」会把看不见的 A 记录一并永久删掉
+  if (searching) {
+    const vis = new Set(at.visibleIds);
+    for (const k of Object.keys(at.selected)) {
+      if (!vis.has(+k)) delete at.selected[k];
+    }
+  }
   if (!at.openYears.__init) {
     if (allYears.length) at.openYears[allYears[0]] = true;
     at.openYears.__init = true;
@@ -515,8 +496,10 @@ function atWeekOfYear(t, year, jan1 = new Date(year, 0, 1), offset = (jan1.getDa
   const p = s.split('-').map(Number);
   if (p.length !== 3 || p[0] !== year) return null;
   const d = new Date(p[0], p[1] - 1, p[2]);
-  // offset 是 1 月 1 日是本周第几天（周一=0）
-  return Math.floor((offset + (d - jan1) / 86400000) / 7) + 1;
+  // offset 是 1 月 1 日是本周第几天（周一=0）。
+  // Math.round：两个本地午夜的毫秒差在夏令时时区不是整天数（±1 小时），
+  // 不取整会让恰为周一的记录被 floor 划进上一周
+  return Math.floor((offset + Math.round((d - jan1) / 86400000)) / 7) + 1;
 }
 function atWeekRange(year, week) {
   const jan1 = new Date(year, 0, 1);
@@ -661,7 +644,10 @@ function dueState(t) {
   if (due.getTime() < now) return { cls:'overdue', tag:'已逾期' };
   const start = t.start_at ? new Date(t.start_at.replace(/-/g,'/')) : null;
   const hasStart = !!(start && !isNaN(start.getTime()));
-  if (hasStart && start.getTime() > now.getTime()) return { cls:'not-started', tag:'' };
+  // 点过「进行中」的事项即使开始时间被编辑推到未来，也保持绿色：
+  // 蓝色「未开始」边框配绿色「进行中」徽章自相矛盾
+  if (hasStart && start.getTime() > now.getTime())
+    return t.in_progress ? { cls:'in-progress', tag:'' } : { cls:'not-started', tag:'' };
   if (due.getTime() < tomorrow) return { cls:'due-today', tag:'今天到期' };
   if (t.in_progress || hasStart) return { cls:'in-progress', tag:'' };
   return { cls:'not-started', tag:'' };
@@ -921,6 +907,15 @@ document.addEventListener('keydown', e => {
   closeCalendar();
   closeTimePicker();
 });
+// 弹窗滚动时关掉时间/日历浮层：两者是 fixed 定位，输入框随弹窗滚走后
+// 浮层留在原屏幕位置，继续点选会写进已滚出视野的输入框（与 winSelect 同策略）。
+// 浮层内部的滚动（时/分列表、日历网格）不在此列。
+document.addEventListener('scroll', e => {
+  const t = e.target;
+  if (t && t.closest && (t.closest('#timePopup') || t.closest('#calPopup'))) return;
+  closeTimePicker();
+  closeCalendar();
+}, true);
 
 // ---------- 时间选择（自绘弹层，双击即确定） ----------
 // 原生 input[type=time] 的弹层是 WebView2 自己绘制的原生控件，DOM 里根本拿不到，
@@ -1202,7 +1197,9 @@ window.restoreTodo = async (id) => {
   const t = await pywebview.api.get(id);
   const name = window.I18N ? I18N.protect(t ? t.title : '这条事项') : (t ? t.title : '这条事项');
   askConfirm('恢复为待办', `确定要把「${name}」恢复为待办吗？恢复后它会回到待办列表，并按原时间重新安排提醒。`, async () => {
-    await pywebview.api.restore(id);
+    const err = await pywebview.api.restore(id);
+    // 重复待办已有未完成的一期时后端会拒绝恢复，避免同系列分叉、提醒翻倍
+    if (typeof err === 'string' && err) { toast('恢复失败', err, true); return; }
     if (state.page === 'archive') { state.at.loaded = false; delete state.at.selected[id]; }
     render();
   }, { okText: '恢复', danger: false });
@@ -1346,7 +1343,12 @@ function detailRepeatText(t) {
   const wd = v => WEEKDAYS[+v] || '周一';   // 配置里存的是 0~6，展示成「周一…周日」
   if (t.repeat_rule === 'daily') return `${rep} ${c.st||''} → ${c.et||''}`;
   if (t.repeat_rule === 'weekly') return `${rep} ${wd(c.sw)} ${c.st||''} → ${wd(c.ew)} ${c.et||''}`;
-  if (t.repeat_rule === 'monthly') return `${rep} ${c.sd||1}日 ${c.st||''} → ${c.ed||1}日 ${c.et||''}`;
+  if (t.repeat_rule === 'monthly') {
+    // 英文按语言直接拼好：中文「15日」会被词典子串替换成病句 "15Day"
+    if (window.I18N && I18N.lang() === 'en')
+      return `${rep} day ${c.sd||1} ${c.st||''} → day ${c.ed||1} ${c.et||''}`;
+    return `${rep} ${c.sd||1}日 ${c.st||''} → ${c.ed||1}日 ${c.et||''}`;
+  }
   return rep;
 }
 function detailWhen(t) {
@@ -1463,8 +1465,9 @@ $('editSave').addEventListener('click', async () => {
     repeat_rule: selVal('fRepeat', 'none'),
     repeat_config: collectRepeatConfig(),
   };
-  const err = await pywebview.api.save(data);
-  if (err) { $('editErr').textContent = err; return; }
+  const r = await pywebview.api.save(data);
+  // 成功返回 {start_at, due_at}（真实落库时间），失败返回错误字符串
+  if (typeof r === 'string') { $('editErr').textContent = r; return; }
   closeTimePicker();
   $('editOverlay').classList.remove('show');
   // 清空搜索词，否则新建/编辑后的待办会被残留的搜索条件过滤掉，看起来像“没保存”
@@ -1475,7 +1478,13 @@ $('editSave').addEventListener('click', async () => {
   // 自动切到能看见这条待办的视图（今天 → 本周 → 全部）。
   let switched = false;
   if (state.page === 'todos') {
-    const sample = { start_at, due_at, status: 0 };
+    // 用后端真实落库的时间判断：重复待办的首条时间由配置推算（如「每周五」
+    // 落在本周五），隐藏时间行里的默认「今天」会被覆盖，不能拿它判断可见性
+    const sample = {
+      start_at: (r && r.start_at) || start_at,
+      due_at: (r && r.due_at) || due_at,
+      status: 0,
+    };
     const fits = sc => inScope(sample, scopeRange(sc));
     if (!fits(state.scope)) {
       const target = ['today', 'week', 'all'].find(fits) || 'all';
@@ -1845,15 +1854,20 @@ async function renderSettings(keepScroll) {
     </div>
     <div class="section">
       <h3>关于</h3>
-      <div class="path">RemindMe · 数据只存在本机，不联网上传<br>数据文件：${esc(path)}</div>
+      <div class="about-head">
+        <div class="about-title">RemindMe${appVersion ? `<span class="ver-chip">v${esc(appVersion)}</span>` : ''}</div>
+        <div class="about-sub">数据只存在本机，不联网上传</div>
+        <div class="path">数据文件：${esc(path)}</div>
+      </div>
+      <div class="set-sep"></div>
       <div class="set-row">
         <div class="info"><div class="t">自动检查更新</div><div class="d">启动时和每隔几小时自动检查新版本，发现后会提醒你，不会自动安装</div></div>
         <button type="button" class="toggle ${updateInfoRaw && updateInfoRaw.auto_check === false ? '' : 'on'}" id="autoUpdateToggle" role="switch" aria-checked="${updateInfoRaw && updateInfoRaw.auto_check === false ? 'false' : 'true'}" aria-label="自动检查更新" onclick="toggleAutoUpdateCheck(this)"></button>
       </div>
-      <div class="set-row">
+      <div class="set-row top">
         <div class="info">
           <div class="t">检查 GitHub 上的新版本</div>
-          <div class="d" id="updateDesc">当前版本 v${esc(appVersion)} · 更新只替换程序，待办数据保持不变</div>
+          <div class="d" id="updateDesc">更新只替换程序，待办数据保持不变</div>
           <div id="updateStatus" class="data-status"></div>
           <div id="updateNotesWrap" class="update-notes-wrap" style="display:none">
             <div class="update-notes-title">更新内容</div>
@@ -1910,7 +1924,7 @@ function _paintUpdatePanel(info) {
   if (btnRollback) btnRollback.style.display = info.has_backup ? '' : 'none';
   // 下载流程自己更新状态文案，期间不要覆盖面板
   if (updateDownloading) return;
-  desc.textContent = '当前版本 v' + (info.current || '') + ' · 更新只替换程序，待办数据保持不变';
+  desc.textContent = '更新只替换程序，待办数据保持不变';
   status.className = 'data-status';
   status.textContent = '';
   show(btnInstall, false);

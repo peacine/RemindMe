@@ -73,8 +73,12 @@ SETTINGS_PATH = os.path.join(app_dir(), "settings.json")
 _SETTINGS_LOCK = threading.RLock()
 LOG_PATH = os.path.join(app_dir(), "runtime.log")
 NOSANDBOX_FLAG = os.path.join(app_dir(), "webview2_nosandbox.flag")
-# 存在这个文件就关掉 GPU 硬件加速（软件渲染），GPU 进程能省一百多 MB
+# 兼容旧开关：存在这个文件也会关掉 GPU 硬件加速（现在默认就关，等同默认）
 NOGPU_FLAG = os.path.join(app_dir(), "webview2_nogpu.flag")
+# 默认用软件渲染（--disable-gpu）：部分显卡 / 驱动 / 远程桌面下 WebView2 硬件合成会白屏
+# （提醒浮窗尤其容易在从隐藏变可见后停在白屏），软件渲染也更省内存。确实需要硬件加速时
+# 在数据目录新建这个文件即可重新打开（存在 webview2_nogpu.flag 时仍以关闭为准）。
+ENABLE_GPU_FLAG = os.path.join(app_dir(), "webview2_gpu.flag")
 # 手动更新：只认 GitHub Releases 里同名 exe 资源，下载到数据目录后再交给
 # 独立的 PowerShell 更新器替换（运行中的 exe 不能直接覆盖）。
 UPDATE_REPO = "peacine/RemindMe"
@@ -111,18 +115,20 @@ def patch_webview2_args():
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 会被它覆盖，所以只能从
     CoreWebView2CreationProperties 这层拦截：子类化后重写 __setattr__，赋值时拼上去。
 
-    两个开关文件（都在 %LOCALAPPDATA%\\RemindMe 下，删掉即恢复默认）：
+    开关文件（都在 %LOCALAPPDATA%\\RemindMe 下，删掉即恢复默认）：
+    - 默认追加 --disable-gpu：关掉硬件加速，避免部分显卡 / 驱动 / 远程桌面下
+      WebView2 白屏，GPU 进程也从 ~290MB 降到 ~110MB，代价是滚动和动画走软件光栅化。
+      需要硬件加速时新建 webview2_gpu.flag（存在 webview2_nogpu.flag 时仍关闭）。
     - webview2_nosandbox.flag → --no-sandbox：这台机器上渲染进程沙箱起不来，不放行
       就没有 renderer 进程，窗口一片空白（页面和 pywebview 桥接都不可用）
-    - webview2_nogpu.flag → --disable-gpu：关掉硬件加速，GPU 进程从 ~290MB 降到
-      ~110MB，代价是滚动和动画改走软件光栅化
+    - webview2_nogpu.flag → --disable-gpu（旧开关，保留兼容）
     """
     if sys.platform != "win32":
         return
     extra = []
     if os.path.exists(NOSANDBOX_FLAG):
         extra.append("--no-sandbox")
-    if os.path.exists(NOGPU_FLAG):
+    if os.path.exists(NOGPU_FLAG) or not os.path.exists(ENABLE_GPU_FLAG):
         extra.append("--disable-gpu")
     # 调试用：临时追加参数，例如 REMINDME_WV_ARGS="--disable-gpu"
     extra += os.environ.get("REMINDME_WV_ARGS", "").split()
@@ -253,7 +259,18 @@ def load_settings():
             with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             return data if isinstance(data, dict) else {}
-        except Exception:
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            # 文件损坏时留一份副本再回落空设置：否则下一次任意写设置都会以 {}
+            # 为基底落盘，把损坏放大成「全部设置被抹掉」且无从找回
+            try:
+                bad = SETTINGS_PATH + ".corrupt"
+                if os.path.exists(SETTINGS_PATH) and not os.path.exists(bad):
+                    shutil.copyfile(SETTINGS_PATH, bad)
+                _log("settings.json 读取失败（已留存 .corrupt 副本）：%s" % e)
+            except Exception:
+                pass
             return {}
 
 def save_settings(s):
@@ -271,7 +288,10 @@ def save_settings(s):
                 except OSError:
                     pass
             os.replace(tmp, SETTINGS_PATH)
-        except Exception:
+        except Exception as e:
+            # 写盘失败（磁盘满/权限/文件被占用）必须留下日志，否则界面报成功
+            # 而设置实际没持久化，重启后「设置丢回旧值」无从排查
+            _log("写 settings.json 失败：%s" % e)
             try:
                 if os.path.exists(tmp):
                     os.remove(tmp)
@@ -457,13 +477,24 @@ def _set_update_state(status, result=None, error=""):
 
 
 def _ver_tuple(text):
-    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(text or ""))
-    return tuple(int(x or 0) for x in m.groups()) if m else None
+    # 支持第 4 段版本号（与 version.py 的 version_tuple 同口径）：
+    # 只取前 3 段时 1.2.3.4 的递增永远检测不到
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(text or ""))
+    if not m:
+        return None
+    groups = list(m.groups())
+    while groups and groups[-1] is None:
+        groups.pop()
+    return tuple(int(x or 0) for x in groups)
 
 
 def _ver_newer(a, b):
     ta, tb = _ver_tuple(a), _ver_tuple(b)
-    return bool(ta and tb and ta > tb)
+    if not ta or not tb:
+        return False
+    # 段数不同时补零对齐：(1,2,3,0) 与 (1,2,3) 是同一版本，不能按元组长度判新旧
+    n = max(len(ta), len(tb))
+    return ta + (0,) * (n - len(ta)) > tb + (0,) * (n - len(tb))
 
 
 def _update_exe_path():
@@ -485,8 +516,11 @@ def _exe_backups(exe):
     folder = os.path.dirname(exe)
     base = os.path.basename(exe)
     stem, ext = os.path.splitext(base)
-    found = set(glob.glob(os.path.join(folder, base + ".bak_*")))
-    name_re = re.compile(r"^%s_v\d+(?:\.\d+)*%s$" % (re.escape(stem), re.escape(ext)), re.IGNORECASE)
+    # glob.escape：目录或 exe 名含 [ ] 等字符时不被当作字符类，否则匹配不到
+    found = set(glob.glob(os.path.join(glob.escape(folder), glob.escape(base + ".bak_") + "*")))
+    # 与 _versioned_backup_path 的清洗规则同口径：版本号允许字母/连字符（如 0.2.0-beta），
+    # 只认纯数字会让带后缀版本的备份永远找不到、无法回退
+    name_re = re.compile(r"^%s_v[0-9A-Za-z._-]+%s$" % (re.escape(stem), re.escape(ext)), re.IGNORECASE)
     try:
         for name in os.listdir(folder):
             if name_re.match(name):
@@ -569,6 +603,8 @@ def _build_update_result(info, tag, ver, url, asset_url, size, sha256, notes):
         "notes": notes,
         "release_url": "https://github.com/%s/releases/tag/%s" % (UPDATE_REPO, tag),
         "has_backup": info["has_backup"],
+        # 清单 / 缓存 / GitHub API 三条来源的结构保持一致，前端读 backup 不会时有时无
+        "backup": info["backup"],
     }
 
 
@@ -621,8 +657,11 @@ def _save_update_cache(result):
         keep = {k: result.get(k) for k in (
             "ok", "current", "latest", "available", "tag", "url", "asset_url",
             "release_url", "size", "sha256", "notes")}
-        with open(UPDATE_CACHE, "w", encoding="utf-8") as f:
+        # 与 settings 相同的原子写：写一半崩溃不能毁掉限流时的兜底缓存
+        tmp = UPDATE_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"at": time.time(), "result": keep}, f, ensure_ascii=False)
+        os.replace(tmp, UPDATE_CACHE)
     except Exception as e:
         _log("写更新缓存失败：%s" % e)
 
@@ -791,6 +830,14 @@ def _download_update(info):
                         percent=int(done * 100 / total) if total else -1)
             if info.get("size") and os.path.getsize(part) != int(info["size"]):
                 raise ValueError("incomplete")
+            # 响应带 Content-Length 时核对实际读取字节数：chunked 截断不会抛
+            # IncompleteRead，只靠 MZ 头会把半截 exe 当成功
+            if total and done != total:
+                raise ValueError("incomplete")
+            # 清单 size / sha256 / Content-Length 至少要有一个可校验来源，
+            # 三者全缺时无法确认文件完整，拒绝安装
+            if not (info.get("size") or info.get("sha256") or total):
+                raise ValueError("incomplete")
             with open(part, "rb") as f:
                 if f.read(2) != b"MZ":
                     raise ValueError("corrupt")
@@ -849,7 +896,8 @@ function Write-Status([string]$state, [string]$message) {
   [System.IO.File]::WriteAllText($statusFile, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
 function Get-Targets {
-  $all = @(Get-CimInstance Win32_Process -Filter "Name = 'RemindMe.exe'" -ErrorAction SilentlyContinue)
+  $name = [System.IO.Path]::GetFileName($exe).Replace("'", "''")
+  $all = @(Get-CimInstance Win32_Process -Filter "Name = '$name'" -ErrorAction SilentlyContinue)
   $full = [System.IO.Path]::GetFullPath($exe).TrimEnd('\')
   return @($all | Where-Object {
     (-not $_.ExecutablePath) -or
@@ -906,7 +954,23 @@ try {
       Write-Status 'failed' ($msg + ' | rollback error: ' + $_.Exception.Message)
     }
   } else {
-    Write-Status 'failed' $msg
+    try {
+      Stop-Targets
+      Start-Sleep -Milliseconds 800
+      if (-not (Test-Path -LiteralPath $exe)) {
+        if (Test-Path -LiteralPath ($exe + '.failed')) {
+          Move-Item -LiteralPath ($exe + '.failed') -Destination $exe -Force
+        } elseif (Test-Path -LiteralPath $backup) {
+          Copy-Item -LiteralPath $backup -Destination $exe -Force
+        }
+      }
+      if (Test-Path -LiteralPath $exe) {
+        Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
+      }
+      Write-Status 'failed' $msg
+    } catch {
+      Write-Status 'failed' ($msg + ' | recovery error: ' + $_.Exception.Message)
+    }
   }
 }
 """
@@ -1015,7 +1079,7 @@ def install_update():
         proc = _start_updater(script)
     except Exception as e:
         _log("启动更新器失败：%s" % e)
-        return {"ok": False, "error": update_msg("download") + str(e)}
+        return {"ok": False, "error": update_msg("updater") + str(e)}
     if not _wait_updater_running(proc):
         _log("更新器未能启动：8 秒内没有进入 running 状态")
         return {"ok": False, "error": update_msg("updater")}
@@ -1193,7 +1257,7 @@ def clamp_backup_keep_days(value):
     """把任意输入收敛到 7 ~ 180 天；非法值回落到默认 30 天。"""
     try:
         days = int(round(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return BACKUP_KEEP_DEFAULT
     return max(BACKUP_KEEP_MIN, min(BACKUP_KEEP_MAX, days))
 
@@ -1267,6 +1331,13 @@ def restore_db_from_file(src_path):
     src = None
     dst = None
     try:
+        # 选中的就是当前正在使用的库文件时直接拒绝：backup API 源/目的同文件
+        # 会互锁到 30 秒超时，界面冻结后还误报「不是有效数据库」
+        try:
+            if os.path.samefile(src_path, DB_PATH):
+                return False, "不能恢复当前正在使用的数据库文件"
+        except OSError:
+            pass
         src = sqlite3.connect(src_path, timeout=30)
         cols = {r[1] for r in src.execute("PRAGMA table_info(todos)")}
         if "title" not in cols:
@@ -1406,6 +1477,12 @@ class Database:
     def __init__(self, path=DB_PATH):
         self.path = path
         with self.conn() as c:
+            # WAL：读写不再互斥。提醒轮询、JS 桥接、备份线程各开连接并发访问，
+            # 默认回滚日志模式下备份持读锁时所有写操作都要排队等锁。
+            try:
+                c.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.DatabaseError:
+                pass  # 个别文件系统不支持 WAL 时退回默认模式
             c.executescript("""
             CREATE TABLE IF NOT EXISTS todos(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1465,7 +1542,9 @@ class Database:
                     _log("清理重复待办 %d 条（同标题/规则/结束时间只保留一条）" % len(dups))
 
     def conn(self):
-        c = sqlite3.connect(self.path, check_same_thread=False)
+        # timeout=30：每小时自动备份 / 恢复持锁期间，界面线程的保存、完成操作
+        # 默认只等 5 秒就抛 "database is locked" 直接报给用户；放宽到 30 秒。
+        c = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
         return c
@@ -1584,6 +1663,21 @@ class Database:
             return sdt, edt
         return None, None
 
+    @staticmethod
+    def _fallback_next(rule, dt):
+        """无重复配置（旧数据）时按规则推进一期。
+
+        「每月」按日历月推进并夹取月末：以前用 4 周（28 天）平移，
+        1月31日 → 2月28日 → 3月28日 → 4月25日……日期逐月漂移。
+        """
+        if rule == 'weekly':
+            return dt + timedelta(weeks=1)
+        if rule == 'monthly':
+            y = dt.year + (dt.month // 12)
+            m = dt.month % 12 + 1
+            return dt.replace(year=y, month=m, day=min(dt.day, calendar.monthrange(y, m)[1]))
+        return dt + timedelta(days=1)
+
     @classmethod
     def _next_occurrence(cls, rule, cfg, base=None):
         """按重复规则与配置推算下一次的 (start_at, due_at)。
@@ -1678,10 +1772,14 @@ class Database:
             end = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
             return start, end
         if kind == "week":
-            week = max(1, min(53, int(flt.get("week") or 1)))
+            # year 按 ISO 周年解释（与 archive_items 的 iy/iw 同口径）；
+            # 周号夹到该 ISO 年的实际最大周数：不存在的第 53 周以前会静默
+            # 回落到 1 月 1 日那一周，过滤出完全无关的记录。
             try:
+                max_week = date(year, 12, 28).isocalendar()[1]
+                week = max(1, min(max_week, int(flt.get("week") or 1)))
                 start = datetime.fromisocalendar(year, week, 1)
-            except ValueError:
+            except (ValueError, OverflowError):
                 start = datetime(year, 1, 1)
             return start, start + timedelta(days=7)
         return datetime(2000, 1, 1), now + timedelta(days=1)
@@ -1805,10 +1903,15 @@ class Database:
         prev_nag = c.execute(
             "SELECT fire_at,nag_count,is_triggered FROM reminders WHERE todo_id=? AND kind='nag'",
             (tid,)).fetchone()
-        c.execute("DELETE FROM reminders WHERE todo_id=?", (tid,))
         row = c.execute("SELECT in_progress FROM todos WHERE id=?", (tid,)).fetchone()
         if row and (row["in_progress"] or 0):
+            # 进行中：开始/结束提醒作废，但催办行要保留（标记已触发）。
+            # 以前连催办一起删掉，之后取消「进行中」时查不到历史行，
+            # 「已催办 N 次」计数被清零。
+            c.execute("DELETE FROM reminders WHERE todo_id=? AND kind<>'nag'", (tid,))
+            c.execute("UPDATE reminders SET is_triggered=1 WHERE todo_id=? AND kind='nag'", (tid,))
             return
+        c.execute("DELETE FROM reminders WHERE todo_id=?", (tid,))
         now = datetime.now()
         # 开始提醒：仅在开始时间尚未到时安排，避免与到期提醒同时立刻弹出
         if start and start > now:
@@ -1881,9 +1984,7 @@ class Database:
                     next_start = next_due = None
                 if not next_due:
                     # 无配置（旧数据）回退：按规则平移，时分沿用当前待办
-                    step = {'daily': timedelta(days=1), 'weekly': timedelta(weeks=1),
-                            'monthly': timedelta(weeks=4)}.get(rule, timedelta(days=1))
-                    next_due = base + step
+                    next_due = self._fallback_next(rule, base)
                     if t.get("start_at") and t.get("due_at"):
                         next_start = next_due - (self._dt(t["due_at"]) - self._dt(t["start_at"]))
                 # 逾期很久的重复待办（例如三天前的「每天」到今天才完成）：
@@ -1894,11 +1995,9 @@ class Database:
                     step_base = next_start or next_due
                     ns, nd = self._next_occurrence(rule, cfg, step_base)
                     if not nd:
-                        # 无配置回退时按固定步长继续推进
-                        step = {'daily': timedelta(days=1), 'weekly': timedelta(weeks=1),
-                                'monthly': timedelta(weeks=4)}.get(rule, timedelta(days=1))
-                        nd = next_due + step
-                        ns = (next_start + step) if next_start else None
+                        # 无配置回退时按规则继续推进（每月按日历月，不是固定 28 天）
+                        nd = self._fallback_next(rule, next_due)
+                        ns = (next_start + (nd - next_due)) if next_start else None
                     if nd <= next_due:
                         break  # 防御：规则异常没有前进，避免死循环
                     next_start, next_due = ns, nd
@@ -1923,13 +2022,30 @@ class Database:
                     self._rebuild(c, cur.lastrowid, next_start, next_due, t.get("remind_before",0))
 
     def restore(self, tid):
+        """恢复归档为待办。返回 None 表示成功，返回字符串表示拒绝原因。
+
+        重复待办完成时已经生成了「下一条」；此时再把旧条恢复成待办，会出现
+        两条同标题/同规则但结束时间不同的未完成项，历史去重和完成防重都拦不住
+        （它们按相同 due_at 匹配），两条各自完成又各自分叉，提醒逐日翻倍。
+        所以系列里已有未完成项时拒绝恢复，提示用户直接处理现有那条。
+        """
         with self.conn() as c:
+            row = c.execute("SELECT * FROM todos WHERE id=?", (tid,)).fetchone()
+            if not row:
+                return None
+            t = dict(row)
+            rule = t.get("repeat_rule") or 'none'
+            if rule != 'none':
+                dup = c.execute("""SELECT id FROM todos
+                    WHERE is_archived=0 AND status=0 AND id<>? AND title=? AND repeat_rule=?
+                      AND COALESCE(repeat_config,'')=COALESCE(?,'')""",
+                    (tid, t["title"], rule, t.get("repeat_config") or '')).fetchone()
+                if dup:
+                    return L("该重复待办已有未完成的一期，无需恢复；请在待办列表中处理现有那条。")
             c.execute("UPDATE todos SET status=0,completed_at=NULL,is_archived=0,complete_notes='',in_progress=0 WHERE id=?", (tid,))
             # 恢复为待办后重建提醒，否则该待办不会再提醒
-            row = c.execute("SELECT * FROM todos WHERE id=?", (tid,)).fetchone()
-            if row:
-                t = dict(row)
-                self._rebuild(c, tid, self._dt(t.get("start_at")), self._dt(t.get("due_at")), t.get("remind_before", 0))
+            self._rebuild(c, tid, self._dt(t.get("start_at")), self._dt(t.get("due_at")), t.get("remind_before", 0))
+        return None
 
     def update_complete_notes(self, tid, notes):
         with self.conn() as c:
@@ -1982,28 +2098,45 @@ class Database:
         now_s = self._ts(now)
         fire = self._ts(self._nag_fire_at(now))
         with self.conn() as c:
-            # 一次查询同时取待补催办的 todo 和它已有的最大催办次数，
-            # 避免每命中一条就再查一次 reminders（轮询每 10 秒一次，积少成多）。
-            rows = c.execute("""SELECT t.id,
+            # INSERT ... SELECT 单语句完成「查缺 + 补插」：保存待办的桥接线程和
+            # 提醒轮询线程会并发调用这里，先 SELECT 再逐条 INSERT 的两步写法
+            # 在并发下会各自判断「没有未触发催办」而各插一条，之后每天双弹。
+            # 单条 SQL 语句在 SQLite 写锁内原子执行，天然消除这个竞态。
+            # nag_count 取历史最大值：旧催办被编辑/重建删掉时次数延续，不从 0 重来。
+            cur = c.execute("""INSERT INTO reminders(todo_id,fire_at,kind,nag_count)
+                SELECT t.id, ?, 'nag',
                     COALESCE((SELECT MAX(r2.nag_count) FROM reminders r2
-                              WHERE r2.todo_id=t.id AND r2.kind='nag'), 0) AS prev_nag
+                              WHERE r2.todo_id=t.id AND r2.kind='nag'), 0)
                 FROM todos t
                 WHERE t.is_archived=0 AND t.status=0 AND t.in_progress=0
                   AND t.start_at IS NOT NULL AND t.start_at<>'' AND t.start_at<=?
                   AND NOT EXISTS (SELECT 1 FROM reminders r
                                   WHERE r.todo_id=t.id AND r.kind='nag' AND r.is_triggered=0)""",
-                (now_s,)).fetchall()
-            for row in rows:
-                # 若旧催办被编辑/重建时删掉，次数延续，不从 0 重新开始
-                c.execute("INSERT INTO reminders(todo_id,fire_at,kind,nag_count) VALUES(?,?,'nag',?)",
-                          (row["id"], fire, row["prev_nag"]))
-        return len(rows)
+                (fire, now_s))
+            inserted = cur.rowcount
+            # 兜底清理历史并发残留：同一待办只保留一条未触发催办（留次数最多的）
+            c.execute("""DELETE FROM reminders WHERE kind='nag' AND is_triggered=0
+                AND id NOT IN (SELECT MAX(id) FROM reminders
+                               WHERE kind='nag' AND is_triggered=0 GROUP BY todo_id)""")
+        return inserted
 
     def advance_nag(self, rid):
-        """催办弹过一次后推到明天 09:00，保持未触发状态以便每天再弹。"""
-        fire = self._ts(self._nag_fire_at(datetime.now(), 1))
+        """催办弹过一次后推到明天 09:00，保持未触发状态以便每天再弹。
+
+        若这条催办已经被排到未来（弹出时轮询就推到了明天 09:00），保持不变：
+        用户把弹窗留到次日凌晨才关闭时，按「关闭时刻的明天」再推一次会跳到
+        后天，整整跳过一天的催办。
+        """
+        now = datetime.now()
         with self.conn() as c:
-            c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE id=?", (fire, rid))
+            row = c.execute("SELECT fire_at FROM reminders WHERE id=?", (rid,)).fetchone()
+            fire_dt = self._nag_fire_at(now, 1)
+            if row:
+                cur = self._dt(row["fire_at"])
+                if cur and cur > now:
+                    fire_dt = cur
+            c.execute("UPDATE reminders SET fire_at=?,is_triggered=0 WHERE id=?",
+                      (self._ts(fire_dt), rid))
 
     def bump_nag(self, rid):
         """催办实际弹出一次，计数 +1（关闭/推迟不重复计数）。"""
@@ -2018,7 +2151,8 @@ class Database:
                 FROM reminders r JOIN todos t ON t.id=r.todo_id
                 WHERE r.is_triggered=0 AND r.fire_at<=? AND t.is_archived=0
                   AND COALESCE(t.in_progress,0)=0
-                ORDER BY CASE r.kind WHEN 'nag' THEN 1 ELSE 0 END, r.fire_at""",
+                ORDER BY CASE r.kind WHEN 'due' THEN 0 WHEN 'start' THEN 1 WHEN 'nag' THEN 2 ELSE 3 END,
+                         r.fire_at""",
                 (now,)).fetchall()
         return [dict(r) for r in rows]
 
@@ -2046,17 +2180,20 @@ class Database:
         """
         due = datetime.now() + timedelta(minutes=minutes)
         with self.conn() as c:
-            row = c.execute("SELECT start_at FROM todos WHERE id=?", (tid,)).fetchone()
+            row = c.execute("SELECT start_at,remind_before FROM todos WHERE id=?", (tid,)).fetchone()
             if not row:
                 return
             start = self._dt(row["start_at"])
+            before = row["remind_before"] or 0
             # 开始时间原本就晚于新的结束时间（还没开始的未来事项）时，把它一起往后挪，
             # 否则会存出「开始 > 结束」的脏数据；已经开始的则保持开始时间不动。
             if start and start > due:
                 start = due - timedelta(minutes=max(int(minutes or 0), 1))
-            c.execute("UPDATE todos SET start_at=?,due_at=?,remind_before=0 WHERE id=?",
+            # 保留用户设置的「提前 N 分钟提醒」：推迟一次不应把该设置永久清零，
+            # 否则后续重复系列继承到的 remind_before 也全变成 0。
+            c.execute("UPDATE todos SET start_at=?,due_at=? WHERE id=?",
                       (self._ts(start), self._ts(due), tid))
-            self._rebuild(c, tid, start, due, 0)
+            self._rebuild(c, tid, start, due, before)
 
 # ---------------- 导出 ----------------
 def filter_label(flt):
@@ -2145,6 +2282,13 @@ def export_excel(items, path):
         ws.append([t["title"], t["notes"] or "", t.get("complete_notes") or "",
                    t.get("start_at") or "", t["due_at"] or "",
                    t["completed_at"] or "", t["created_at"]])
+    # 公式注入防护：openpyxl 把以 = 开头的字符串按公式写入，用户标题/备注
+    # "=1+1" 导出后显示 2（数据失真），=HYPERLINK/DDE 还可能触发外部请求。
+    # 强制按文本存储，内容原样保留。
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            if isinstance(cell.value, str) and cell.value[:1] in ("=", "+", "-", "@"):
+                cell.data_type = "s"
     for i, w in enumerate([28, 40, 34, 20, 20, 20, 20], 1):
         ws.column_dimensions[chr(64 + i)].width = w
     wb.save(path)
@@ -2224,13 +2368,18 @@ class Api:
             if start and due and due < start:
                 return L("结束时间不能早于开始时间")
             if data.get("id"):
+                tid = data["id"]
                 self._db.update(data)
             else:
-                self._db.add(data)
+                tid = self._db.add(data)
             # 开始时间已过的待办要立刻催办一次，不能等 10 秒后的常规轮询
             self._db.ensure_nags()
             self._app.kick_reminders()
-            return None
+            # 返回真实落库的起止时间：重复待办的首条时间由配置推算，会覆盖前端
+            # 隐藏时间行里的默认日期；前端要用真实时间判断「保存后当前视图能否
+            # 看到这条」，否则自动切视图失效，用户以为没保存上。
+            row = self._db.get(tid) or {}
+            return {"start_at": row.get("start_at"), "due_at": row.get("due_at")}
         except Exception as e:
             return str(e)
 
@@ -2241,6 +2390,13 @@ class Api:
             # 完成是用户最核心的操作，异常要落到日志和返回值里，不能让前端弹窗卡住不关
             _log("完成待办失败（%s）：%s" % (tid, e))
             return L("完成失败：") + str(e)
+        # 丢弃队列里同一条待办还没弹出的其它提醒（开始 + 结束同轮到期、催办等）。
+        # 否则刚在浮窗点完「确认完成」关掉，队列里残留的同一条旧提醒会立刻再弹一次，
+        # 看起来就像「点完成又弹出一模一样的弹窗」（每天重复的待办尤其明显）。
+        try:
+            self._app.drop_queued_reminders(tid)
+        except Exception as e:
+            _log("丢弃已完成待办的排队提醒失败：%s" % e)
         # 从桌面提醒浮窗点「确认完成」时，主窗口列表看不到任何变化（不会重新渲染），
         # 看起来就像「完成了却不归档」，所以完成后主动让主窗口刷新一次
         self._refresh_main()
@@ -2286,7 +2442,7 @@ class Api:
         return self._db.delete_many(ids)
 
     def restore(self, tid):
-        self._db.restore(tid)
+        return self._db.restore(tid)
 
     def snooze_todo(self, tid, minutes):
         self._db.snooze_todo(tid, minutes)
@@ -2582,6 +2738,7 @@ class Api:
                 # 不会再把窗口重新显示出来；同时清掉兜底显示标记，防止 0.5 秒后又被显示
                 self._app._reminder_visible = False
                 self._app._pending_show = False
+                self._app._reminder_token = ""
                 if self._app.remind_win:
                     self._app.remind_win.hide()
         except Exception as e:
@@ -2591,29 +2748,33 @@ class Api:
         except Exception as e:
             _log("切换到下一条提醒失败: %s" % e)
 
-    def resize_reminder(self, height):
+    def resize_reminder(self, height, token=""):
         """调整桌面提醒浮窗高度（内容长短变化时由页面量高后调用，左上角固定）。
 
         页面那边已经按屏幕可用高度做过一次上限收口，这里只做兜底，
-        避免异常值把窗口拉到屏幕外或缩成一条线。
+        避免异常值把窗口拉到屏幕外或缩成一条线。token 用来丢掉上一条提醒
+        迟到的量高回调（避免旧回调把下一条或已关闭的窗口重新顶出来）。
         """
         try:
             if self._app.remind_win:
                 from webview.window import FixPoint
                 h = max(160, min(int(height), 1400))
                 with self._app._reminder_win_lock:
-                    self._app.remind_win.resize(400, h, FixPoint.NORTH | FixPoint.WEST)
-                    # 新提醒：高度调好后马上显示（页面来不及回调时由兜底定时器显示）
+                    live_token = getattr(self._app, "_reminder_token", "")
+                    if token and live_token and token != live_token:
+                        return
                     if getattr(self._app, "_pending_show", False):
-                        self._app._pending_show = False
-                        self._app.remind_win.show()
-                        self._app._reminder_visible = True
+                        self._app._show_reminder_locked(h)
                     elif not getattr(self._app, "_reminder_visible", False):
-                        # 坑：pywebview 的 resize() 内部用的是 SetWindowPos(..., SWP_SHOWWINDOW)，
-                        # 会把刚隐藏的窗口重新显示出来。填完成情况→确认完成后页面会收缩高度，
-                        # 这次「量高」发生在隐藏之后，窗口就又被顶出来，看起来像「按了没反应」。
-                        # 所以窗口本来就该是隐藏状态时，量完高再藏回去。
-                        self._app.remind_win.hide()
+                        # 窗口已隐藏：直接跳过 resize。
+                        # 坑：pywebview 的 resize() 内部用 SetWindowPos(..., SWP_SHOWWINDOW)，
+                        # 会把刚隐藏的窗口重新「顶」出来。点「确认完成」后 hide_reminder 先隐藏窗口，
+                        # 紧接着页面把完成情况输入框收起触发 ResizeObserver → autosize → 这里量高；
+                        # 老做法是 resize 之后再 hide，窗口会「显一下又藏回去」，肉眼就是一次闪屏。
+                        # 隐藏期间高度无需同步：下一条提醒显示前会重新渲染并量高（_show_reminder_locked）。
+                        return
+                    else:
+                        self._app.remind_win.resize(400, h, FixPoint.NORTH | FixPoint.WEST)
         except Exception as e:
             _log("调整提醒窗高度失败: %s" % e)
 
@@ -2664,10 +2825,18 @@ class Api:
     # ---- 托盘右键菜单 ----
     def tray_summary(self):
         rows = self._db.active()
-        today = datetime.now().strftime("%Y-%m-%d")
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        now_s = self._db._ts(now)
         n_today = 0
         for t in rows:
-            if (t.get("start_at") or "").startswith(today) or (t.get("due_at") or "").startswith(today):
+            # 与主界面「今天」视图同口径：按 [开始日, 结束日] 与今天是否相交判断，
+            # 跨天事项（昨天开始、明天结束）今天也要计入；逾期未完成的照旧带出。
+            s = (t.get("start_at") or "")[:10]
+            d = (t.get("due_at") or "")[:10]
+            if (not s or s <= today) and (not d or d >= today):
+                n_today += 1
+            elif (t.get("status") or 0) == 0 and t.get("due_at") and t["due_at"] < now_s:
                 n_today += 1
         # theme 一起返回：菜单窗口常驻隐藏，靠这次刷新同步应用主题，
         # 避免系统深色但应用设成浅色时菜单配色对不上
@@ -2748,7 +2917,11 @@ class Api:
 
     def toggle_autostart(self):
         new = not is_autostart()
-        set_autostart(new)
+        if not set_autostart(new):
+            # 注册表写入失败（组策略/安全软件拦截）时返回真实状态，
+            # 不能向界面报假成功
+            _log("开机自启切换失败：注册表写入被拒绝")
+            return is_autostart()
         return new
 
     def db_path(self):
@@ -3077,6 +3250,13 @@ class Api:
                 # 后台线程（提醒循环等）拿的是 app.db，这里一起换掉，
                 # 免得恢复后新提醒还按旧连接去读
                 self._app.db = self._db
+                # 恢复进来的备份里可能带着大量「当时未完成」的过期开始/结束提醒，
+                # 下一轮轮询会全部到期逐条弹窗。这些是历史时刻的提醒，恢复后一律
+                # 标记已触发；未完成事项的每日催办仍会由 ensure_nags 正常补上。
+                with self._db.conn() as c:
+                    c.execute("""UPDATE reminders SET is_triggered=1
+                        WHERE is_triggered=0 AND kind<>'nag' AND fire_at<=?""",
+                              (self._db._ts(datetime.now()),))
             # 清空旧提醒队列、关闭正在显示的提醒窗，避免旧库的提醒残留
             self._app.reset_after_restore()
             return {"ok": True, "msg": L("备份已恢复，界面将重新加载")}
@@ -3177,6 +3357,10 @@ class App:
         self._reminder_shown_at = 0.0
         # 新提醒先让页面量好高度（resize_reminder）再显示窗口，避免先弹出 300px 再跳高
         self._pending_show = False
+        # 当前正在显示的提醒标记（每次弹出生成新 token）与内容：用来确认提醒页真的渲染成功、
+        # 丢弃上一条提醒迟到的量高回调，以及兜底显示前核对内容
+        self._reminder_token = ""
+        self._reminder_payload = None
         # 提醒窗当前是否处于显示状态：resize() 带 SWP_SHOWWINDOW，会把隐藏的窗口重新顶出来，
         # 所以量完高后要按这个标记把窗口藏回去
         self._reminder_visible = False
@@ -3347,13 +3531,15 @@ class App:
         pt = ctypes.wintypes.POINT()
         hwnd, dpi = None, 96
         try:
-            hwnd = self.tray_win.native.Handle.ToInt32()
+            # ToInt64 + c_void_p：64 位下句柄低 32 位最高位为 1 时 ToInt32 得到
+            # 负数，按默认 c_int 传参变成无效句柄，菜单定位静默失败
+            hwnd = ctypes.c_void_p(self.tray_win.native.Handle.ToInt64())
             dpi = u.GetDpiForWindow(hwnd) or 96
         except Exception:
             # 首次右键时隐藏窗可能还没创建句柄，先显示一次再取（随即会被摆到光标处）
             try:
                 self.tray_win.show()
-                hwnd = self.tray_win.native.Handle.ToInt32()
+                hwnd = ctypes.c_void_p(self.tray_win.native.Handle.ToInt64())
                 dpi = u.GetDpiForWindow(hwnd) or 96
             except Exception as e:
                 _log(f"托盘菜单取窗口句柄失败: {e}")
@@ -3534,10 +3720,10 @@ class App:
                 end = dnd_end_datetime()
                 end_s = self.db._ts(end) if end else None
                 for p in due:
-                    if p["rkind"] == "nag":
-                        # 催办本来就是每天一次，直接推到明天 09:00
-                        self.db.advance_nag(p["rid"])
-                    elif end_s:
+                    if end_s:
+                        # 催办也挪到免打扰结束时刻：以前一律推到「明天 09:00」，
+                        # 若免打扰结束时间晚于 09:00（如 22:00→10:00），明天 09:00
+                        # 仍在时段内，会被再次顺延，催办永远弹不出来。
                         with self.db.conn() as c:
                             c.execute("UPDATE reminders SET fire_at=? WHERE id=?",
                                       (end_s, p["rid"]))
@@ -3549,15 +3735,23 @@ class App:
             self._dnd_hold_pending = False
             if merge and len(due) >= 2:
                 items = []
+                seen_ids = set()
                 for p in due:
                     if p["rkind"] == "nag":
                         self.db.advance_nag(p["rid"])
-                        if p["id"] in already_ids:
-                            continue                  # 本轮已有其它提醒，催办静默顺延
+                        # 同一待办本轮已有其它提醒、或已收过一条催办（历史并发残留
+                        # 的多条 nag）时静默顺延，不重复进摘要
+                        if p["id"] in already_ids or p["id"] in seen_ids:
+                            continue
+                        seen_ids.add(p["id"])
                         self.db.bump_nag(p["rid"])
                         p["nag_count"] = (p.get("nag_count") or 0) + 1
                     else:
                         self.db.mark_triggered(p["rid"])
+                        # 同一条待办同一轮最多出现一次（如开始 + 结束提醒同时过期）
+                        if p["id"] in seen_ids:
+                            continue
+                        seen_ids.add(p["id"])
                     items.append({
                         "id": p["id"], "rid": p["rid"], "title": p.get("title") or "",
                         "start_at": p.get("start_at") or "", "due_at": p.get("due_at") or "",
@@ -3569,16 +3763,26 @@ class App:
                     self.enqueue_reminder({"kind": "summary", "count": len(items), "items": items})
                 return
 
+            seen_ids = set()
             for p in due:
                 if p["rkind"] == "nag":
                     # 催办不消耗掉，只是推到明天同一时刻，并累计催办次数
                     self.db.advance_nag(p["rid"])
-                    if p["id"] in already_ids:
-                        continue  # 本轮已有其它提醒，催办静默顺延，不计数
+                    # 本轮已有其它提醒、或同一待办已弹过一条催办（历史并发残留）时
+                    # 静默顺延，不重复弹窗、不计数
+                    if p["id"] in already_ids or p["id"] in seen_ids:
+                        continue
+                    seen_ids.add(p["id"])
                     self.db.bump_nag(p["rid"])
                     p["nag_count"] = (p.get("nag_count") or 0) + 1
                 else:
                     self.db.mark_triggered(p["rid"])
+                    # 同一条待办同一轮最多弹一次：开始/结束提醒都过期时（如应用在
+                    # 两个时间点之后才启动）不再把第二条塞进队列，避免完成一条后
+                    # 又弹出一模一样的旧提醒
+                    if p["id"] in seen_ids:
+                        continue
+                    seen_ids.add(p["id"])
                 self.notify(L("待办提醒"), p["title"])
                 self.enqueue_reminder(p)
 
@@ -3587,59 +3791,247 @@ class App:
             self._reminder_queue.append(p)
         self.show_next_reminder()
 
+    def _reminder_payload_alive(self, p):
+        """排队中的这条提醒对应的待办是否还值得弹（未完成、未归档、未进行中）。
+
+        完成待办时虽然会主动清队列，但主窗口操作、并发轮询等路径仍可能在队列里
+        留下旧提醒；弹出前再校验一次，避免把已完成的待办原样再弹一遍。
+        汇总窗（kind=summary）单独处理，这里视为有效。
+        """
+        if not isinstance(p, dict):
+            return False
+        if p.get("kind") == "summary":
+            return True
+        tid = p.get("id")
+        if tid is None:
+            return False
+        try:
+            with self.db.conn() as c:
+                row = c.execute(
+                    "SELECT is_archived,status,COALESCE(in_progress,0) ip FROM todos WHERE id=?",
+                    (tid,)).fetchone()
+            return bool(row) and not row["is_archived"] and (row["status"] or 0) == 0 and not row["ip"]
+        except Exception as e:
+            _log("校验排队提醒状态失败（忽略，照常显示）：%s" % e)
+            return True
+
     def show_next_reminder(self):
         """显示队列里的下一条提醒；当前窗口仍开着时先不动。
 
         最后一条弹出超过 10 分钟仍未处理，视为被用户忽略，直接换下一条，
         避免一条忘关的弹窗把后续所有提醒都堵死。
         """
+        dropped = 0
         with self._reminder_lock:
             if not self._reminder_queue:
                 return
             if self._reminder_showing and time.time() - self._reminder_shown_at < 600:
                 return
-            p = self._reminder_queue.pop(0)
-            self._reminder_showing = True
-            self._reminder_shown_at = time.time()
+            p = None
+            while self._reminder_queue:
+                cand = self._reminder_queue.pop(0)
+                if self._reminder_payload_alive(cand):
+                    p = cand
+                    break
+                dropped += 1
+            if p is None:
+                self._reminder_showing = False
+                p = None
+            else:
+                self._reminder_showing = True
+                self._reminder_shown_at = time.time()
+        if dropped:
+            _log("跳过 %d 条已失效的排队提醒（待办已完成/已归档/进行中）" % dropped)
+        if p is None:
+            return
         payload_data = dict(p)
         payload_data["theme"] = resolved_theme()
         payload_data["lang"] = current_lang()
-        payload = json.dumps(payload_data, ensure_ascii=False)  # 同一条提醒可能走重试/回退，只序列化一次
+        token = "%d_%s" % (int(time.time() * 1000),
+                           payload_data.get("rid") or payload_data.get("count") or 0)
+        with self._reminder_win_lock:
+            self._reminder_token = token
+            self._reminder_payload = payload_data
+            self._pending_show = bool(self.remind_win)
         # 提醒声音功能已移除：提醒弹出时不再播放提示音（play_chime 保留但不再调用）。
-        # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到
+        # 桌面右上角独立置顶提醒窗，主窗口最小化到托盘时也能看到。
+        # 注意：任何时候都不把提醒塞进主窗口里当浮层——那看起来就是「提醒跑到主界面里了」；
+        # 独立提醒窗渲染失败就在提醒窗里重载重试，最后才降级为系统托盘通知。
         try:
-            if self.remind_win:
-                try:
-                    # 先渲染并量高：页面量完会回调 resize_reminder，由它把窗口调到合适高度再显示，
-                    # 避免先弹出固定 300px 再跳一下；页面异常没回调时，0.5 秒后兜底显示。
-                    with self._reminder_win_lock:
-                        self._pending_show = True
-                        self.remind_win.evaluate_js(f"showReminder({payload})")
-                        t = threading.Timer(0.5, self._show_reminder_fallback)
-                        t.daemon = True
-                        t.start()
-                except Exception as e:
+            if not self.remind_win:
+                with self._reminder_win_lock:
                     self._pending_show = False
-                    _log(f"桌面提醒窗显示失败，回退主窗口：{e}")
-                    if self.window:
-                        self.window.evaluate_js(f"showReminder({payload})")
-            elif self.window:
-                self.window.evaluate_js(f"showReminder({payload})")
-        except Exception:
-            pass
+                _log("独立提醒窗不存在，改为托盘通知")
+                self._notify_reminder_fallback(payload_data)
+                return
+            # 先渲染并量高：页面量完会回调 resize_reminder，由它把窗口调到合适高度再显示，
+            # 避免先弹出固定 300px 再跳一下；页面异常没回调时，0.5 秒后兜底显示。
+            self._start_reminder_render(payload_data, token, 1)
+        except Exception as e:
+            with self._reminder_win_lock:
+                self._pending_show = False
+            _log(f"桌面提醒窗显示失败：{e}")
+            self._notify_reminder_fallback(payload_data)
 
-    def _show_reminder_fallback(self):
-        """页面没回调 resize_reminder 时的兜底：先把窗口显示出来，别让提醒卡住不弹。"""
+    def _reminder_page_ready(self, timeout):
+        """提醒窗页面（网页脚本 + pywebview 桥接）是否已经就绪。"""
+        try:
+            ev = getattr(getattr(self.remind_win, "events", None), "_pywebviewready", None)
+            if ev is None:
+                return True
+            return bool(ev.wait(timeout))
+        except Exception:
+            return False
+
+    def _reload_reminder_page(self):
+        """页面没就绪 / 白屏时重新载入提醒页，返回是否等到页面就绪。"""
+        try:
+            win = self.remind_win
+            if not win:
+                return False
+            url = getattr(win, "real_url", None)
+            if not url:
+                return False
+            shown = getattr(getattr(win, "events", None), "shown", None)
+            if shown is not None and not shown.is_set():
+                # 窗口本身还没创建好（极早启动时），重载 API 会在这里干等，交给下次重试
+                return False
+            _log("重新加载提醒窗页面：%s" % url)
+            win.load_url(url)
+            return self._reminder_page_ready(6.0)
+        except Exception as e:
+            _log("重新加载提醒窗页面失败：%s" % e)
+            return False
+
+    def _render_reminder_payload(self, payload_data, token):
+        """把提醒内容写进提醒窗并确认页面真的渲染成功；页面没就绪 / 失败时重载后重试一次。"""
+        data = dict(payload_data)
+        data["__token"] = token
+        script = "showReminder(%s)" % json.dumps(data, ensure_ascii=False)
+        win = self.remind_win
+        for attempt in (1, 2):
+            try:
+                if not self._reminder_page_ready(4.0 if attempt == 1 else 6.0):
+                    raise RuntimeError("提醒窗页面未就绪")
+                res = win.evaluate_js(script)
+                if res is True or res == "true":
+                    return True
+                raise RuntimeError("showReminder 返回 %r" % (res,))
+            except Exception as e:
+                _log("提醒窗渲染失败（第 %d 次）：%s" % (attempt, e))
+                if attempt == 1:
+                    self._reload_reminder_page()
+        return False
+
+    def _start_reminder_render(self, payload_data, token, attempt=1):
+        """在独立提醒窗里渲染提醒；失败自动重载重试，绝不回退到主界面。"""
         with self._reminder_win_lock:
             if not getattr(self, "_pending_show", False):
                 return
+            if token != self._reminder_token:
+                return
+        ok = False
+        try:
+            ok = self._render_reminder_payload(payload_data, token)
+        except Exception as e:
+            _log("提醒窗渲染异常（第 %d 轮）：%s" % (attempt, e))
+        if ok:
+            # 先渲染并量高：页面量完会回调 resize_reminder，由它把窗口调到合适高度再显示，
+            # 避免先弹出固定 300px 再跳一下；页面异常没回调时，0.5 秒后兜底显示。
+            t = threading.Timer(0.5, self._show_reminder_fallback, args=(token, 0))
+            t.daemon = True
+            t.start()
+            return
+        if attempt < 2:
+            _log("提醒窗渲染失败，1.5 秒后重新加载重试（第 %d 轮）" % (attempt + 1))
+            t = threading.Timer(1.5, self._start_reminder_render,
+                                args=(payload_data, token, attempt + 1))
+            t.daemon = True
+            t.start()
+            return
+        with self._reminder_win_lock:
+            if not getattr(self, "_pending_show", False) or token != self._reminder_token:
+                return
             self._pending_show = False
+        _log("提醒窗多次渲染失败，改为托盘通知")
+        self._notify_reminder_fallback(payload_data)
+
+    def _notify_reminder_fallback(self, payload_data):
+        """独立提醒窗渲染不出来时的兜底：只发系统托盘通知并释放队列占位。
+
+        绝不把提醒改到主窗口内显示——用户要求待办提醒始终是桌面右上角的独立浮窗。
+        """
+        try:
+            title = str((payload_data or {}).get("title") or "")
+            self.notify(L("待办提醒"), title or L("待办提醒"))
+        except Exception as e:
+            _log("提醒兜底通知失败：%s" % e)
+        try:
+            t = threading.Timer(0.3, self.reminder_done)
+            t.daemon = True
+            t.start()
+        except Exception as e:
+            _log("提醒兜底推进队列失败：%s" % e)
+
+    def _show_reminder_locked(self, height):
+        """把提醒窗显示出来（调用方必须已持有 _reminder_win_lock）。
+
+        关键顺序：先走 pywebview 的 show()（WinForms Show + Activate），再 resize 到目标高度。
+        隐藏创建的 WebView2 窗口如果只靠 resize() 内部的 SetWindowPos(SWP_SHOWWINDOW) 顶出来，
+        部分机器上会一直停在白屏（WebView2 没有真正激活 / 重绘）；显示后再触发一次页面重绘。
+        """
+        from webview.window import FixPoint
+        win = self.remind_win
+        win.show()
+        self._pending_show = False
+        self._reminder_visible = True
+        win.resize(400, height, FixPoint.NORTH | FixPoint.WEST)
+        try:
+            win.evaluate_js("window.repaintReminder && window.repaintReminder()")
+        except Exception as e:
+            _log("提醒窗强制重绘失败：%s" % e)
+
+    def _show_reminder_fallback(self, token="", attempt=0):
+        """页面没回调 resize_reminder 时的兜底：先确认内容真的渲染了再显示，绝不把白页顶出来。
+
+        一直确认不了渲染时只降级为系统托盘通知，不会把提醒塞进主窗口里显示。
+        """
+        if not token:
+            return
+        payload_data = None
+        with self._reminder_win_lock:
+            if not getattr(self, "_pending_show", False):
+                return
+            if token != self._reminder_token:
+                return
+            rendered = False
             try:
-                if self.remind_win:
-                    self.remind_win.show()
-                    self._reminder_visible = True
+                rendered = self.remind_win.evaluate_js(
+                    "window.__reminderRenderToken === %s" % json.dumps(token)) is True
             except Exception as e:
-                _log(f"兜底显示提醒窗失败：{e}")
+                _log("检查提醒窗渲染状态失败：%s" % e)
+            if rendered:
+                try:
+                    hv = self.remind_win.evaluate_js("window.__reminderLastH || 300")
+                    h = int(hv) if isinstance(hv, (int, float)) and hv > 0 else 300
+                except Exception:
+                    h = 300
+                try:
+                    self._show_reminder_locked(max(160, min(h, 1400)))
+                except Exception as e:
+                    _log("兜底显示提醒窗失败：%s" % e)
+                return
+            if attempt < 12:
+                # 页面可能还在渲染：稍后再核对一次，期间不显示空白窗
+                t = threading.Timer(0.5, self._show_reminder_fallback, args=(token, attempt + 1))
+                t.daemon = True
+                t.start()
+                return
+            self._pending_show = False
+            payload_data = getattr(self, "_reminder_payload", None)
+            _log("提醒窗 6 秒内未确认渲染，改为托盘通知")
+        if payload_data:
+            self._notify_reminder_fallback(payload_data)
 
     def reminder_done(self):
         """提醒浮窗已隐藏：释放占位，继续显示下一条。"""
@@ -3658,19 +4050,23 @@ class App:
             dropped = len(self._reminder_queue) - len(keep)
             self._reminder_queue[:] = keep
         if dropped:
-            _log("已点进行中：丢弃队列中同一条待办的 %d 条提醒" % dropped)
+            _log("丢弃队列中同一条待办的 %d 条旧提醒" % dropped)
         return dropped
 
     def reset_after_restore(self):
         """恢复数据后清掉旧库留下的提醒状态，避免旧提醒继续弹出或误操作新库。"""
         with self._reminder_lock:
             self._reminder_queue.clear()
-        self._reminder_showing = False
+            self._reminder_showing = False
         with self._reminder_win_lock:
             self._pending_show = False
             self._reminder_visible = False
+            self._reminder_token = ""
+            self._reminder_payload = None
         self._last_poll_ts = None
-        self._dnd_hold_pending = False
+        # 恢复进来的旧库里可能有一批过期催办；下一轮按「合并摘要」处理，
+        # 避免几十条旧提醒逐条弹窗轰炸
+        self._dnd_hold_pending = True
         # 不在 JS 桥接调用栈里直接 evaluate_js（可能和 UI 线程互等），延迟一点再清窗口
         t = threading.Timer(0.05, self._reset_reminder_windows)
         t.daemon = True
@@ -4334,8 +4730,6 @@ def start_work_area_watcher(window, interval=0.25):
                     _log("窗口未跟到工作区 %s，稍后随下次最大化重算" % (area,))
             except Exception as e:
                 _log(f"工作区监听异常：{e}")
-            except Exception as e:
-                _log(f"工作区监听异常：{e}")
 
     threading.Thread(target=worker, name="work-area-watch", daemon=True).start()
 
@@ -4418,8 +4812,12 @@ def main():
             app.remind_win.hide()
         except Exception:
             pass
-        app._reminder_visible = False
-        app._pending_show = False
+        # 与 hide_reminder / resize_reminder 同一把锁：resize 回调持锁读这些标记，
+        # 锁外修改会留下检查-执行窗口，刚隐藏的窗口可能被并发量高回调重新顶出来
+        with app._reminder_win_lock:
+            app._reminder_visible = False
+            app._pending_show = False
+            app._reminder_token = ""
         try:
             app.reminder_done()
         except Exception as e:

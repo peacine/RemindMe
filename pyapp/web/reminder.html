@@ -172,6 +172,8 @@ window.resetReminder = function () {
   clearTimeout(hideTimer);
   hideTimer = null;
   data = null;
+  window.__reminderRenderToken = '';
+  window.__reminderLastH = 0;
   $('notes').value = '';
   $('doneBox').style.display = 'none';
   $('summaryBox').classList.add('hidden');
@@ -205,6 +207,16 @@ async function closeWithDefer() {
   try { await pywebview.api.snooze(rid, CLOSE_MINUTES); } catch (e) {}
 }
 
+// flash 模式的 10 秒自动消失：触发时若正在填完成情况则重新排定，
+// 不能直接 return——否则用户取消输入后窗口变成常驻，与「10 秒后自动消失」不符
+function armFlashTimer() {
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(function () {
+    if ($('doneBox').style.display === 'block') { armFlashTimer(); return; }
+    closeWithDefer();
+  }, 10000);
+}
+
 // 按内容自动量高：卡片高度随标题/备注长短变化，窗口跟着变，底部按钮永远不被裁掉。
 // 内容超过屏幕可用高度时，只在正文区内部滚动，按钮仍固定可见。
 let lastSentH = 0, sizing = false;
@@ -231,14 +243,27 @@ function autosize() {
       h = natural;
     }
     h = Math.max(150, h);
+    window.__reminderLastH = h;
     if (h !== lastSentH) {
       lastSentH = h;
-      if (window.pywebview && pywebview.api) pywebview.api.resize_reminder(h);
+      if (window.pywebview && pywebview.api)
+        pywebview.api.resize_reminder(h, window.__reminderRenderToken || '');
     }
   } finally {
     sizing = false;
   }
 }
+
+// 显示完成后由后端调用：重新触发一次入场动画并强制布局，避免部分显卡 / WebView2
+// 版本在窗口从隐藏变可见后不刷新合成层，画面停在白屏。
+window.repaintReminder = function () {
+  const card = $('card');
+  if (!card) return false;
+  card.style.animation = 'none';
+  void card.offsetWidth;
+  card.style.animation = '';
+  return true;
+};
 
 // 字体加载完、滚动条出现导致折行变化等都会让内容高度晚一步变化；
 // 用 ResizeObserver 跟随，保证窗口高度始终贴着内容（内容变矮也会缩回去）
@@ -312,6 +337,7 @@ function renderSummary() {
 
 window.showReminder = function (p) {
   data = p;
+  window.__reminderRenderToken = p.__token || '';
   clearTimeout(hideTimer);
   // 新提醒：清掉上一条填过的完成情况和高度缓存。textarea 的 value 不会随窗口隐藏
   // 自动清空，不重置会把上一次的完成备注直接带进新弹窗；lastSentH 归零保证新内容
@@ -342,13 +368,10 @@ window.showReminder = function (p) {
     renderSummary();
     if (window.pywebview && pywebview.api) {
       pywebview.api.get_setting('remind_stay').then(function (stay) {
-        if (stay === 'flash') hideTimer = setTimeout(function () {
-          if ($('doneBox').style.display === 'block') return;
-          closeWithDefer();
-        }, 10000);
+        if (stay === 'flash') armFlashTimer();
       }).catch(function () {});
     }
-    return;
+    return true;
   }
   $('summaryBox').classList.add('hidden');
   $('mainBtns').classList.remove('hidden');
@@ -391,13 +414,24 @@ window.showReminder = function (p) {
     pywebview.api.get_setting('remind_stay').then(function (stay) {
       // 10 秒内没点任何按钮就自动消失：当作「关闭」，同样 1 小时后再提醒，
       // 不能就这么把这条提醒消耗掉（以前是直接 hide，等于永远不再提醒了）
-      if (stay === 'flash') hideTimer = setTimeout(function () {
-        if ($('doneBox').style.display === 'block') return; // 正在填完成情况，别抢
-        closeWithDefer();
-      }, 10000);
+      if (stay === 'flash') armFlashTimer();
     }).catch(function () {});
   }
+  return true;
 };
+
+// 桥接超时的哨兵值：不能 resolve(null)——complete 成功也返回 null，
+// 超时会被当成成功，提醒被消耗掉而待办实际没归档/没改状态
+const API_TIMEOUT = {};
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise(function (resolve) { setTimeout(function () { resolve(API_TIMEOUT); }, ms); })
+  ]);
+}
+function showRetryTip() {
+  $('tag').textContent = '⚠ ' + T('操作超时，请重试', 'Timed out, please retry');
+}
 
 // 手动点右上角关闭：默认 1 小时后再提醒
 $('close').addEventListener('click', function () {
@@ -409,21 +443,25 @@ $('progress').addEventListener('click', async function () {
   if (btn.disabled) return;
   btn.disabled = true;
   const tid = data.id, rid = data.rid;
+  let r = null;
   try {
-    // 同样先让后端处理完再关窗，避免操作没落地而窗口已经消失
-    await Promise.race([
-      pywebview.api.set_in_progress(tid, true, rid),
-      new Promise(function (resolve) { setTimeout(resolve, 2500); })
-    ]);
+    // 先让后端处理完再关窗，避免操作没落地而窗口已经消失
+    r = await withTimeout(pywebview.api.set_in_progress(tid, true, rid), 2500);
   } catch (e) {
-  } finally {
-    btn.disabled = false;
-    hide(); // 关窗并释放占位，继续显示下一条
+    r = API_TIMEOUT;
   }
+  btn.disabled = false;
+  if (r === API_TIMEOUT) {
+    // 超时结果未知：留在窗口里让用户重试（set_in_progress 幂等），不能假装成功
+    showRetryTip();
+    return;
+  }
+  hide(); // 关窗并释放占位，继续显示下一条
 });
 // 进入完成情况输入态：把上方的「进行中 / 已完成」那一排藏起来，只留下方的
 // 「取消 / 确认完成」，避免英文界面里两个按钮都叫 Done 时重复点击错按钮
 $('done').addEventListener('click', function () {
+  $('notes').value = '';   // 取消后再次打开不带入上次残留的备注（与汇总流程一致）
   $('mainBtns').classList.add('hidden');
   $('doneBox').style.display = 'block';
   autosize();
@@ -439,35 +477,41 @@ $('doneCancel').addEventListener('click', closeDoneBox);
 $('sumList').addEventListener('click', async function (e) {
   const btn = e.target.closest && e.target.closest('button[data-act]');
   if (!btn || !data || data.kind !== 'summary' || btn.disabled) return;
+  // 完成情况输入态打开时冻结列表按钮：否则其它条目的操作会移动数组，
+  // 让正在输入的那条错位（完成到别的待办头上）
+  if ($('doneBox').style.display === 'block') return;
   const box = btn.closest('.sum-item');
   const i = +box.dataset.i;
   const it = data.items[i];
   if (!it) return;
   if (btn.dataset.act === 'done') {
-    data._completing = i;
+    data._completing = it.rid;   // 记 rid 而非索引：数组变动后仍能定位到同一条
     $('notes').value = '';
     $('doneBox').style.display = 'block';
     autosize();
     return;
   }
   btn.disabled = true;
+  let r = null;
   try {
-    await Promise.race([
-      pywebview.api.set_in_progress(it.id, true, it.rid),
-      new Promise(function (resolve) { setTimeout(resolve, 2500); })
-    ]);
-  } catch (e) {
-  } finally {
-    btn.disabled = false;
-    if (!data) return;
-    data.items.splice(i, 1);
-    data.count = data.items.length;
-    if (!data.items.length) hide(); else renderSummary();
+    r = await withTimeout(pywebview.api.set_in_progress(it.id, true, it.rid), 2500);
+  } catch (e2) {
+    r = API_TIMEOUT;
   }
+  btn.disabled = false;
+  if (!data) return;
+  if (r === API_TIMEOUT) { showRetryTip(); return; }  // 结果未知：不移除条目，可重试
+  // 按 rid 重新定位再移除：await 期间其它条目可能已被处理，旧索引不可靠
+  const idx = data.items.findIndex(function (x) { return x.rid === it.rid; });
+  if (idx >= 0) data.items.splice(idx, 1);
+  data.count = data.items.length;
+  if (!data.items.length) hide(); else renderSummary();
 });
 $('sumOpen').addEventListener('click', function () {
   if (window.pywebview && pywebview.api) pywebview.api.tray_action('show');
-  hide();
+  // 与「稍后处理」同样整批推迟：这批提醒已被标记触发，只 hide 不推迟的话，
+  // 用户去主界面看了一眼没处理，开始/结束提醒就永久消失了
+  closeWithDefer();
 });
 $('sumClose').addEventListener('click', function () { closeWithDefer(); });
 $('doneOk').addEventListener('click', async function () {
@@ -478,7 +522,17 @@ $('doneOk').addEventListener('click', async function () {
   if (btn.disabled) return;                 // 连点只算一次，避免重复完成
   btn.disabled = true;
   const isSum = data.kind === 'summary' && data._completing != null;
-  const sumItem = isSum ? data.items[data._completing] : null;
+  // 按 rid 定位而非旧索引：输入期间数组可能已被其它操作变动
+  const sumItem = isSum
+    ? data.items.find(function (x) { return x.rid === data._completing; })
+    : null;
+  if (isSum && !sumItem) {
+    // 这条已经不在汇总里（被并发处理掉了）：收起输入框回到列表，不误完成别的条
+    btn.disabled = false;
+    closeDoneBox();
+    if (data && data.kind === 'summary') renderSummary();
+    return;
+  }
   const tid = isSum ? sumItem.id : data.id;
   const rid = isSum ? sumItem.rid : data.rid;
   const notes = $('notes').value || '';
@@ -486,13 +540,16 @@ $('doneOk').addEventListener('click', async function () {
   try {
     // 先落库再关窗：以前是先隐藏窗口再调后端，后端万一没执行成功，
     // 窗口已经没了、也没有任何提示，用户只会觉得「确认完成了却没归档」。
-    // 2.5 秒兜底，桥接异常时窗口也不会一直卡着不关。
-    err = await Promise.race([
-      pywebview.api.complete(tid, notes),
-      new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 2500); })
-    ]);
+    // 2.5 秒兜底只判定「结果未知」，留在窗口里让用户重试（complete 幂等），
+    // 绝不能把超时当成功去消耗提醒。
+    err = await withTimeout(pywebview.api.complete(tid, notes), 2500);
   } catch (e) {
     err = T('完成失败：', 'Could not complete: ') + (e && e.message ? e.message : e);
+  }
+  if (err === API_TIMEOUT) {
+    btn.disabled = false;
+    showRetryTip();
+    return;
   }
   if (err) {
     // 失败就留在浮窗里，按钮恢复可点，用户能重试；不能关窗假装成功
@@ -503,7 +560,8 @@ $('doneOk').addEventListener('click', async function () {
   try { await pywebview.api.mark_triggered(rid); } catch (e) {}
   btn.disabled = false;
   if (isSum && data) {
-    data.items.splice(data._completing, 1);
+    const idx = data.items.findIndex(function (x) { return x.rid === rid; });
+    if (idx >= 0) data.items.splice(idx, 1);
     data._completing = null;
     data.count = data.items.length;
     $('doneBox').style.display = 'none';

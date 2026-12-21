@@ -146,25 +146,13 @@ body.is-max .rs-handle { display:none; }
 .nav-spacer { flex:1; }
 /* 收起态：菜单项保持原尺寸 172px，只由侧栏裁切，图标相对侧栏位置不动。
    展开/收起都沿用 12.5px 左内边距（不做过渡），图标中心始终在 33.5px，切换时
-   图标不会左右挪动。蓝底伪元素宽度收到 43px，正好落在可见内容区；数量徽章
-   在收起的宽度过渡进行中先隐藏，等缩回到位（.settled）后才显示：类似 iOS /
-   微信图标未读角标的布局，实心蓝色圆形小标签（多位数自动拉成胶囊）骑在底块
-   右上角，圆心压在角上、一半探出底块，白色数字；内侧靠白色描边与任何底色
-   （浅灰侧栏 / 灰 hover / 蓝选中）分隔，外加轻投影保证清晰。未选中且不 hover
-   时图标不带常驻底块。 */
+   图标不会左右挪动。蓝底伪元素宽度收到 43px，正好落在可见内容区；待办数量
+   徽章只在侧栏展开时显示，收起后直接隐藏，不显示任何数量角标。 */
 .nav.collapsed .nav-item { width:172px; }
 .nav.collapsed .nav-item::before { width:43px; }
 .nav-item .lbl { transition: opacity .16s; }
 .nav.collapsed .nav-item .lbl { opacity:0; }
 .nav.collapsed .nav-item .badge { display:none; }
-.nav.collapsed.settled .nav-item .badge {
-  display:flex; position:absolute; top:-8px; left:43px; transform:translateX(-50%); margin:0;
-  box-sizing:border-box; min-width:16px; height:16px; padding:0 4px;
-  align-items:center; justify-content:center;
-  font-size:10px; line-height:1; font-weight:700; letter-spacing:-.1px;
-  color:#fff; background:var(--accent); border-radius:8px;
-  box-shadow:0 0 0 1.5px #fff, 0 2px 5px rgba(0,0,0,.25);
-}
 .nav-toggle {
   display:flex; align-items:center; justify-content:center; flex:none;
   height:32px; margin-top:8px; border:none; background:transparent;
@@ -503,6 +491,9 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
   max-height:90vh; overflow-y:auto;
 }
 @keyframes dlgIn { from{opacity:0} to{opacity:1} }
+/* 详情弹窗由双击打开：软件渲染下 200ms 淡入会先露出空遮罩、内容再慢慢浮现，
+   看起来像「闪一下」。双击是连续动作，弹窗应瞬间完整出现，不做淡入。 */
+#detailOverlay .dialog { animation: none; }
 .dialog h2 { font-size:19px; font-weight:600; margin-bottom:20px; }
 /* 详情弹窗允许选中文字并手动复制；全局 user-select:none 只用于卡片区防误选 */
 #detailOverlay .dialog, #detailOverlay .dialog * {
@@ -702,6 +693,9 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .set-row { display:flex; align-items:center; padding:10px 0; gap:14px; }
 /* 免打扰的时间行要折到下一行铺满整行 */
 .set-row.wrap { flex-wrap:wrap; }
+/* 左侧会展开状态/更新内容的行（检查更新）：按钮与标题顶部对齐，
+   内容变高时按钮不再悬在整块中间 */
+.set-row.top { align-items:flex-start; }
 .set-row .info { flex:1; min-width:0; }
 .set-row .info .t { font-size:13.5px; }
 /* 说明文字统一 12px：以前 11.5 / 11 / 12.5 混用，同页内看起来像两个字号体系 */
@@ -789,6 +783,17 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 }
 .toggle.on::after { left:23px; }
 .path { font-size:12px; color:var(--text3); word-break:break-all; line-height:1.7; }
+/* 「关于」头部：应用名 + 版本徽章一行，隐私说明与数据文件路径分层，
+   不再把名字、说明、长路径挤成两行小灰字 */
+.about-head { padding:2px 0 6px; }
+.about-title { display:flex; align-items:center; gap:8px; font-size:14px; font-weight:600; }
+.ver-chip {
+  font-size:11px; font-weight:500; color:var(--text2);
+  background:var(--chip); border:1px solid var(--border); border-radius:999px;
+  padding:2px 8px; font-variant-numeric:tabular-nums; line-height:1.4;
+}
+.about-sub { font-size:12px; color:var(--text3); margin-top:3px; }
+.about-head .path { margin-top:6px; }
 
 /* ---------- 设置页控件统一规格 ---------- */
 /* 右侧可点控件（按钮 / 下拉 / 快捷键）统一成同一套材质：32px 高、12.5px 字、
