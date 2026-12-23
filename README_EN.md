@@ -15,6 +15,12 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 > Requires the WebView2 runtime (built into Windows 11; usually already installed with Edge on Windows 10). If something goes wrong, check `%LOCALAPPDATA%\RemindMe\runtime.log`.
 > WebView2 runs with software rendering by default (`--disable-gpu`, also uses less memory) to avoid blank windows on some GPUs / drivers / remote desktop sessions; to enable hardware acceleration, create `webview2_gpu.flag` under `%LOCALAPPDATA%\RemindMe\`. If the WebView2 sandbox cannot start (whole window blank and the log says the page is not ready), create `webview2_nosandbox.flag` to add `--no-sandbox`.
 
+## Screenshot
+
+Home page (To-dos): Today / This week / All views, four status-color cards (red / orange / green / blue), repeat badges, search, and the new to-do button.
+
+![RemindMe home page](docs/screenshots/home.png)
+
 ## Features
 
 ### To-dos
@@ -27,7 +33,7 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
   - **Orange · Due today**: ends today but not started yet, as a nudge;
   - **Green · In progress**: you clicked "In progress", or the start time has arrived;
   - **Blue · Not started**: start time is still in the future.
-- **Card outlines**: all four sides share the same solid 1px status-colored border with identical thickness and color on every edge (no single side is emphasized). On hover the whole outline deepens and emits a soft **glow that follows the status color** (tight 1px outline + near glow + a very faint outer halo, with a small radius so the light hugs the card edge).
+- **Card status cue**: all four sides keep a neutral light border, and an 8px status-colored dot before the title indicates the red / orange / green / blue status. On hover the card emits a soft **edge glow that follows the status color** (tight 1px outline + near glow + a very faint outer halo, with a small radius so the light hugs the card edge). Card action buttons (edit / complete / delete, and restore / delete in Archive) use a neutral chip background with muted icons by default, revealing their semantic blue / green / red colors only on hover to reduce visual noise and accidental clicks.
 - **Drag to reorder**; double-click for a read-only detail view.
 
 ### Reminders
@@ -65,15 +71,15 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 ### App update
 
 - **Automatic update check** (on by default): runs about 2.5 seconds after launch, then every 6 hours. When a newer version is found, the app shows a "New version vX available" toast if the main window is visible, or a tray notification when it is hidden/minimized. Can be turned off in Settings; turning it back on checks immediately.
-- **Update panel state machine**: `Checking…` → up to date / update available (`New version vX · current vY`) / check failed; repeated clicks are ignored while checking.
+- **Check results are brief toasts**: clicking "Check for updates" shows `Checking…` on the button and ignores repeated clicks; the result (up to date / new version vX / check failed) appears once as an auto-dismissing toast instead of a persistent status line in Settings. When an update is available, "Download & restart" and "Skip / Notify me again" appear.
 - **Skip this version / Notify me again**: skipping a version persists to settings so neither automatic checks nor the panel keep nagging; "Notify me again" clears it and re-checks immediately.
-- **What's New**: when installing an update, the release notes of that version are written to settings; on the next launch the app shows a one-time "Updated to vX" dialog with the release notes (user/release text is never translated), dismissed by "Got it". The update panel also shows the release notes directly when a newer version is available.
+- **What's New**: when installing an update, the release notes of that version are written to settings; on the next launch the app shows a one-time "Updated to vX" dialog with the release notes (user/release text is never translated), dismissed by "Got it". The Settings → About panel hides the "What's new" release notes, while check for updates / download & restart / roll back remain available.
 - In Settings, "About → Check for updates" reads the latest version and compares it with the built-in version; "Download & restart" appears only when a newer version exists. The check tries the static manifest `update.json` on several mirrors in order (`cdn.jsdelivr.net` → `fastly.jsdelivr.net` → `raw.githubusercontent.com`), which does not consume the anonymous GitHub API quota and avoids 403 rate limiting from shared proxy exits; if all manifests time out or are malformed, it automatically falls back to the GitHub Releases API.
 - The downloaded exe is verified by file size, PE header, and the SHA-256 provided by the GitHub asset. Replacement is performed by a separate updater after this app exits, followed by an automatic restart; to-do data is unaffected. The updater's status file distinguishes in-progress from final states, so the new version waits until the update actually finishes (success / failure) before reporting the result instead of showing it one launch cycle late.
 - During an update the previous exe is kept as a versioned copy (for example `RemindMe_v0.1.6.exe`), while the new build is placed back as `RemindMe.exe` and restarted. If the new version fails to start, the updater automatically restores the old one and restarts; you can also click "Roll back" at any time (the exe directory keeps the last 5 old-version backups and also recognizes legacy `.bak_*` names).
 - Downloads try the GitHub direct link first, then fall back to the GitHub API asset channel; if the network is unavailable, an error is shown and local use continues normally.
 - Check results are cached in memory for 3 minutes and persisted to disk. On GitHub rate limiting (403 / 429), a missing repository, or a network failure, the last successful result is returned with a "last checked result" note instead of a vague "network failure". A cache from a different app version is discarded.
-- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag and the repository's root `update.json` must match it (currently `v0.1.9`) for the update check to recognize a new version. After each release, update `update.json` and purge jsDelivr's cache.
+- The version number is maintained only in `pyapp/version.py`; the GitHub Release tag and the repository's root `update.json` must match it (currently `v0.1.10`) for the update check to recognize a new version. After each release, update `update.json` and purge jsDelivr's cache.
 
 ### Interface
 
@@ -104,7 +110,7 @@ To-dos, settings, and backups all stay on your machine: no account, no telemetry
 | | Backup / Restore data | Manual backup and restore; action buttons share the same width |
 | About | Automatic update check | Once after launch, then every 6 hours; shows a toast or tray notification when a new version exists |
 | | Check for updates / Download & restart | Multi-mirror manifest check, verify and replace; roll back on failure |
-| | Skip this version / Notify me again | Skip reminders for that version, or restore them and re-check; release notes are shown directly in the panel when an update is found |
+| | Skip this version / Notify me again | Skip reminders for that version, or restore them and re-check (check results are toast-only, no persistent status or release notes in the panel) |
 | | Roll back | Restore the previous old-version backup and restart (shown when a backup exists) |
 
 > Every setting change shows a "Saved successfully" toast.
@@ -127,7 +133,7 @@ RemindMe/
 │       ├── reminder.html     # Desktop reminder window
 │       └── tray.html         # Tray right-click menu
 ├── tools/build_patched.py    # PyInstaller entry with a Python 3.10rc2 compatibility patch
-├── docs/                     # Early design documents (requirements, UI, database, packaging)
+├── docs/                     # Design documents and screenshots (screenshots/home.png)
 ├── TODO.md                   # Iteration notes and requirements
 ├── update.json               # Static update-check manifest (read from jsDelivr first, GitHub API fallback)
 ├── README.md                 # Chinese documentation

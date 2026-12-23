@@ -3759,7 +3759,9 @@ class App:
                         "nag_count": p.get("nag_count") or 0,
                     })
                 if items:
-                    self.notify(L("待办提醒"), reminder_summary_msg(len(items)))
+                    # 不在入队前先发一条「待办提醒」空通知：摘要窗能正常显示时无需重复打扰，
+                    # 显示失败则由 _notify_reminder_fallback 发一条带标题摘要的托盘通知，
+                    # 避免降级后只剩「待办提醒」四个字、或一次降级收到两条通知。
                     self.enqueue_reminder({"kind": "summary", "count": len(items), "items": items})
                 return
 
@@ -3791,18 +3793,8 @@ class App:
             self._reminder_queue.append(p)
         self.show_next_reminder()
 
-    def _reminder_payload_alive(self, p):
-        """排队中的这条提醒对应的待办是否还值得弹（未完成、未归档、未进行中）。
-
-        完成待办时虽然会主动清队列，但主窗口操作、并发轮询等路径仍可能在队列里
-        留下旧提醒；弹出前再校验一次，避免把已完成的待办原样再弹一遍。
-        汇总窗（kind=summary）单独处理，这里视为有效。
-        """
-        if not isinstance(p, dict):
-            return False
-        if p.get("kind") == "summary":
-            return True
-        tid = p.get("id")
+    def _todo_alert_alive(self, tid):
+        """指定待办是否还值得提醒（未完成、未归档、未进行中）。"""
         if tid is None:
             return False
         try:
@@ -3814,6 +3806,41 @@ class App:
         except Exception as e:
             _log("校验排队提醒状态失败（忽略，照常显示）：%s" % e)
             return True
+
+    def _reminder_payload_alive(self, p):
+        """排队中的这条提醒对应的待办是否还值得弹（未完成、未归档、未进行中）。
+
+        完成待办时虽然会主动清队列，但主窗口操作、并发轮询等路径仍可能在队列里
+        留下旧提醒；弹出前再校验一次，避免把已完成的待办原样再弹一遍。
+        汇总窗（kind=summary）要把 items 里已失效的待办一并剔除，全失效则不再弹窗。
+        """
+        if not isinstance(p, dict):
+            return False
+        if p.get("kind") == "summary":
+            items = p.get("items") or []
+            if not items:
+                return False
+            ids = [it.get("id") for it in items if isinstance(it, dict) and it.get("id") is not None]
+            if not ids:
+                return False
+            try:
+                with self.db.conn() as c:
+                    q = ",".join("?" for _ in ids)
+                    rows = c.execute(
+                        "SELECT id,is_archived,status,COALESCE(in_progress,0) ip FROM todos WHERE id IN (%s)" % q,
+                        ids).fetchall()
+                alive_ids = {r["id"] for r in rows
+                             if not r["is_archived"] and (r["status"] or 0) == 0 and not r["ip"]}
+            except Exception as e:
+                _log("校验摘要提醒状态失败（忽略，照常显示）：%s" % e)
+                return True
+            kept = [it for it in items if isinstance(it, dict) and it.get("id") in alive_ids]
+            if len(kept) != len(items):
+                p["items"] = kept
+                p["count"] = len(kept)
+                _log("摘要提醒剔除 %d 条已完成/归档/进行中的待办" % (len(items) - len(kept)))
+            return bool(kept)
+        return self._todo_alert_alive(p.get("id"))
 
     def show_next_reminder(self):
         """显示队列里的下一条提醒；当前窗口仍开着时先不动。
@@ -3960,10 +3987,29 @@ class App:
         """独立提醒窗渲染不出来时的兜底：只发系统托盘通知并释放队列占位。
 
         绝不把提醒改到主窗口内显示——用户要求待办提醒始终是桌面右上角的独立浮窗。
+        汇总提醒没有顶层 title，这里要用条数 + 待办标题拼出正文，避免降级后
+        用户只看到一条没有内容的「待办提醒」。
         """
         try:
-            title = str((payload_data or {}).get("title") or "")
-            self.notify(L("待办提醒"), title or L("待办提醒"))
+            p = payload_data or {}
+            title = L("待办提醒")
+            if p.get("kind") == "summary":
+                items = p.get("items") or []
+                body = reminder_summary_msg(len(items) or int(p.get("count") or 0))
+                names = [str((it or {}).get("title") or "").strip() for it in items]
+                names = [n for n in names if n]
+                if names:
+                    sep = ", " if current_lang() == "en" else "、"
+                    colon = ": " if current_lang() == "en" else "："
+                    joined = sep.join(names)
+                    max_len = 180 if current_lang() == "en" else 150
+                    if len(joined) > max_len:
+                        joined = joined[:max_len] + ("..." if current_lang() == "en" else "…")
+                    body = body + colon + joined
+                self.notify(title, body)
+            else:
+                msg = str(p.get("title") or "")
+                self.notify(title, msg or title)
         except Exception as e:
             _log("提醒兜底通知失败：%s" % e)
         try:
@@ -4040,15 +4086,48 @@ class App:
         self.show_next_reminder()
 
     def drop_queued_reminders(self, tid):
-        """丢掉队列里属于同一条待办的提醒。
+        """丢掉队列里属于同一条待办的提醒（含汇总提醒里的对应条目）。
 
         提醒循环会把同一轮里到期的提醒一次性全塞进队列，开始/结束提醒同时到期时
         同一条待办会排两条；点了「进行中」后第二条必须一起丢掉，否则刚关窗又弹一个。
+        汇总提醒没有顶层 id，要按 items 里的待办 id 剔除，否则排队期间完成/归档
+        其中一条后，仍会弹出包含已完成项的过期汇总窗。
         """
+        def _prune(items):
+            if not isinstance(items, list):
+                return items, False
+            kept = [it for it in items if not isinstance(it, dict) or it.get("id") != tid]
+            return kept, len(kept) != len(items)
+
         with self._reminder_lock:
-            keep = [p for p in self._reminder_queue if p.get("id") != tid]
-            dropped = len(self._reminder_queue) - len(keep)
+            keep = []
+            dropped = 0
+            for p in self._reminder_queue:
+                if p.get("id") == tid:
+                    dropped += 1
+                    continue
+                if p.get("kind") == "summary":
+                    items, hit = _prune(p.get("items"))
+                    if hit:
+                        if items:
+                            p["items"] = items
+                            p["count"] = len(items)
+                        else:
+                            dropped += 1
+                            continue
+                keep.append(p)
             self._reminder_queue[:] = keep
+        # 当前正在展示的汇总窗 payload 也同步剔除，避免降级通知/稍后处理再带上已完成项
+        with self._reminder_win_lock:
+            cur = getattr(self, "_reminder_payload", None)
+            if isinstance(cur, dict) and cur.get("kind") == "summary":
+                items, hit = _prune(cur.get("items"))
+                if hit:
+                    if items:
+                        cur["items"] = items
+                        cur["count"] = len(items)
+                    else:
+                        self._reminder_payload = None
         if dropped:
             _log("丢弃队列中同一条待办的 %d 条旧提醒" % dropped)
         return dropped

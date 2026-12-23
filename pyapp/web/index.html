@@ -226,19 +226,19 @@ body.is-max .rs-handle { display:none; }
   transition:background .15s, border-color .15s, box-shadow .2s;
   animation: fadeIn .25s ease both;
 }
-/* 状态色边框：整圈四边都是 1px 同一状态实色，四边粗细与颜色完全一致（不再单独加深左侧）。
-   --glow 是状态主色，--ga / --gb 是两层光的强度（近处柔光 / 远处晕染），hover 时统一取用。 */
-.card.overdue     { --glow:#E24B4A; --gr:rgba(226,75,74,.50);  --ga:rgba(226,75,74,.20);  --gb:rgba(226,75,74,.07);
-                    border-color:#E24B4A; }
-.card.due-today   { --glow:#EF9F27; --gr:rgba(239,159,39,.52); --ga:rgba(239,159,39,.22); --gb:rgba(239,159,39,.08);
-                    border-color:#EF9F27; }
-.card.in-progress { --glow:#1D9E75; --gr:rgba(29,158,117,.50); --ga:rgba(29,158,117,.20); --gb:rgba(29,158,117,.07);
-                    border-color:#1D9E75; }
-.card.not-started { --glow:#0067C0; --gr:rgba(0,103,192,.48);  --ga:rgba(0,103,192,.19);  --gb:rgba(0,103,192,.07);
-                    border-color:#0067C0; }
-/* hover：状态色柔光三层叠加 —— 1px 同色描边收紧轮廓，紧贴卡片一层柔光 + 一层极淡外晕（半径刻意做小，
-   只在卡片边缘周围 10~18px 内发光，不往列表缝隙里扩散）。
-   z-index 抬到相邻卡片之上，否则向下扩散的那半个光晕会被下一张卡片的白色底盖掉一条。 */
+/* 状态色：卡片保持中性描边，只在标题前用一个 8px 状态圆点表达状态；
+   --glow 是圆点主色，--gr / --ga / --gb 用于 hover 时的边缘光晕。 */
+.card.overdue     { --glow:#E24B4A; --gr:rgba(226,75,74,.50);  --ga:rgba(226,75,74,.20);  --gb:rgba(226,75,74,.07); }
+.card.due-today   { --glow:#EF9F27; --gr:rgba(239,159,39,.52); --ga:rgba(239,159,39,.22); --gb:rgba(239,159,39,.08); }
+.card.in-progress { --glow:#1D9E75; --gr:rgba(29,158,117,.50); --ga:rgba(29,158,117,.20); --gb:rgba(29,158,117,.07); }
+.card.not-started { --glow:#0067C0; --gr:rgba(0,103,192,.48);  --ga:rgba(0,103,192,.19);  --gb:rgba(0,103,192,.07); }
+.card.overdue .card-title::before, .card.due-today .card-title::before,
+.card.in-progress .card-title::before, .card.not-started .card-title::before {
+  content:''; display:inline-block; width:8px; height:8px; border-radius:50%;
+  margin-right:8px; vertical-align:1px; background:var(--glow); pointer-events:none;
+}
+/* hover：中性灰底光晕；有状态色的卡片叠加状态色边缘描边 + 近处柔光 + 极淡外晕，
+   光沿卡片圆角自然贴合；z-index 抬到相邻卡片之上，避免向下扩散的光晕被下一张卡片的白底盖掉。 */
 .card:hover {
   z-index:2;
   background:var(--card-hover);
@@ -246,8 +246,8 @@ body.is-max .rs-handle { display:none; }
 }
 .card.overdue:hover, .card.due-today:hover,
 .card.in-progress:hover, .card.not-started:hover {
-  border-color:var(--glow);
-  box-shadow:0 0 0 1px var(--gr), 0 0 9px 2px var(--ga), 0 0 18px 4px var(--gb);
+  border-color:var(--gr);
+  box-shadow:0 0 0 1px var(--gr), 0 0 12px 2px var(--ga), 0 0 22px 4px var(--gb);
 }
 /* 深色底上同色光更吃亮度，两层光各提一点，避免糊成一片看不见 */
 :root[data-theme="dark"] .card.overdue     { --ga:rgba(226,75,74,.24); --gb:rgba(226,75,74,.09); }
@@ -283,19 +283,25 @@ body.is-max .rs-handle { display:none; }
 .card-meta { font-size:12px; color:var(--text3); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
 .card-actions { display:flex; gap:6px; align-items:center; flex:none; }
 .card > .card-actions { align-self:center; }
+/* 操作按钮：默认统一浅灰底 + 灰化图标，悬停才显出对应语义色，减少常驻色块与误点 */
 .icon-btn {
   border:none; cursor:pointer; padding:0;
   width:30px;height:30px;border-radius:7px;
+  background:var(--chip);
   display:flex;align-items:center;justify-content:center;
-  transition:filter .15s;
+  transition:background .15s, filter .15s;
 }
-.icon-btn svg { width:18px;height:18px;display:block; }
-.icon-btn:hover { filter:brightness(1.12); }
+.icon-btn svg { width:18px;height:18px;display:block; filter:grayscale(1) brightness(.35); opacity:.7;
+  transition:filter .15s, opacity .15s; }
+.icon-btn:hover svg { filter:none; opacity:1; }
 .icon-btn:active { filter:brightness(.9); }
-.icon-btn.edit    { background:#378ADD; }
-.icon-btn.done    { background:#1D9E75; }
-.icon-btn.del     { background:#E24B4A; }
-.icon-btn.restore { background:#8A8F98; }
+.icon-btn.edit:hover    { background:#378ADD; }
+.icon-btn.done:hover    { background:#1D9E75; }
+.icon-btn.del:hover     { background:#E24B4A; }
+.icon-btn.restore:hover { background:#8A8F98; }
+/* 深色底上 chip 更暗，灰化图标提亮一档保持可辨识 */
+:root[data-theme="dark"] .icon-btn svg { filter:grayscale(1) brightness(.75); opacity:.72; }
+:root[data-theme="dark"] .icon-btn:hover svg { filter:none; opacity:1; }
 
 /* 空状态 */
 .empty {
@@ -811,13 +817,16 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .settings .hk-btn { display:inline-flex; align-items:center; justify-content:center; }
 .settings .btn { padding:0 14px; }
 .settings .btn.small { height:32px; padding:0 14px; font-size:12.5px; }
-.settings .win-sel-btn { padding:0 12px; min-width:148px; }
+/* 下拉框宽度在渲染时按全部选项中最长的一条固定（fitWinSelectWidth），
+   切换选项时宽度不变；不设 max-width，长文案也能完整展开。 */
+.settings .win-sel-btn { padding:0 12px; min-width:64px; }
 /* 上面统一把控件行高压到 line-height:1，但标签带 overflow:hidden，
    12.5px 的行盒装不下 14px 的字形，g/y 这类降部会被裁掉。
    只把标签行高放宽，按钮高度和居中不变。 */
-.settings .win-sel-label { line-height:1.5; }
-/* 备份保留这种短值下拉不跟着拉 148px：内容只有「7 天」，拉太长右侧一片空 */
-.settings .win-select.ws-compact .win-sel-btn { width:88px; min-width:0; justify-content:space-between; }
+.settings .win-sel-label { line-height:1.5; overflow:visible; text-overflow:clip; }
+/* 备份保留这类短值下拉同样按最长选项定宽，不再固定 88px */
+.settings .win-select.ws-compact .win-sel-btn,
+.settings .win-select.data-act .win-sel-btn { min-width:64px; padding:0 10px; }
 .settings .hk-btn { padding:0 12px; min-width:148px; font-variant-numeric:tabular-nums; }
 .settings .btn:hover,
 .settings .win-sel-btn:hover,
@@ -833,10 +842,9 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 .settings .btn.danger:hover { background:rgba(232,17,35,.14); }
 :root[data-theme="dark"] .settings .btn.danger { color:#FF9AA2; background:rgba(232,17,35,.18); }
 :root[data-theme="dark"] .settings .btn.danger:hover { background:rgba(232,17,35,.26); }
-/* 数据管理区操作按钮统一宽度：更改 / 备份保留下拉 / 立即备份 / 覆盖恢复
-   右边缘对齐成一列，不再因字数不同宽窄参差。 */
+/* 数据管理区按钮保持统一宽度，右边缘对齐成一列；备份保留下拉按内容自适应，
+   与它们右对齐但宽度随选项文字变化。 */
 .settings .btn.data-act { width:88px; padding:0 10px; }
-.settings .win-select.data-act .win-sel-btn { width:88px; }
 
 /* Toast：底部居中轻提示，不遮挡顶部工具栏与搜索框 */
 .toast {

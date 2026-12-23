@@ -1572,9 +1572,43 @@ function wsEnsureOption(id, def) {
   return cur;
 }
 
+// 按全部选项中最长的一条固定触发框宽度，避免切换选项时按钮忽宽忽窄
+function fitWinSelectWidth(id) {
+  const def = state.winSelects[id];
+  const btn = document.querySelector(`.win-sel-btn[data-ws="${id}"]`);
+  if (!def || !btn || !def.options.length) return;
+  const label = btn.querySelector('.win-sel-label');
+  const arrow = btn.querySelector('.win-sel-arrow');
+  const cs = getComputedStyle(btn);
+  const lcs = label ? getComputedStyle(label) : cs;
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:fixed;left:-9999px;top:0;visibility:hidden;white-space:nowrap;';
+  probe.style.font = lcs.font || '';
+  probe.style.fontSize = lcs.fontSize;
+  probe.style.fontFamily = lcs.fontFamily;
+  probe.style.fontWeight = lcs.fontWeight;
+  probe.style.letterSpacing = lcs.letterSpacing;
+  document.body.appendChild(probe);
+  let maxText = 0;
+  for (const o of def.options) {
+    const raw = String(o.label == null ? '' : o.label);
+    // 选项存的是中文原文，英文界面由 i18n 就地翻译，测量要用当前语言的实际文案
+    probe.textContent = window.I18N ? I18N.t(raw) : raw;
+    maxText = Math.max(maxText, probe.getBoundingClientRect().width);
+  }
+  probe.remove();
+  const extra = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight)
+    + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)
+    + (parseFloat(cs.columnGap) || 0)
+    + (arrow ? arrow.getBoundingClientRect().width : 12);
+  btn.style.width = Math.ceil(maxText + extra + 2) + 'px';
+}
+
 function winSelectHtml(id, def) {
   state.winSelects[id] = def;
   const cur = wsEnsureOption(id, def);
+  // 等本次 innerHTML 插入完成后再测量，确保拿到真实计算样式
+  requestAnimationFrame(() => fitWinSelectWidth(id));
   return `<div class="win-select ${def.cls || ''}" data-ws-wrap="${esc(id)}">
     <button type="button" class="win-sel-btn" data-ws="${esc(id)}"
             aria-haspopup="listbox" aria-expanded="false"
@@ -1856,8 +1890,6 @@ async function renderSettings(keepScroll) {
       <h3>关于</h3>
       <div class="about-head">
         <div class="about-title">RemindMe${appVersion ? `<span class="ver-chip">v${esc(appVersion)}</span>` : ''}</div>
-        <div class="about-sub">数据只存在本机，不联网上传</div>
-        <div class="path">数据文件：${esc(path)}</div>
       </div>
       <div class="set-sep"></div>
       <div class="set-row">
@@ -1868,7 +1900,6 @@ async function renderSettings(keepScroll) {
         <div class="info">
           <div class="t">检查 GitHub 上的新版本</div>
           <div class="d" id="updateDesc">更新只替换程序，待办数据保持不变</div>
-          <div id="updateStatus" class="data-status"></div>
           <div id="updateNotesWrap" class="update-notes-wrap" style="display:none">
             <div class="update-notes-title">更新内容</div>
             <div id="updateNotes" class="update-notes" data-i18n-skip></div>
@@ -1883,6 +1914,11 @@ async function renderSettings(keepScroll) {
           <button class="btn primary" id="installUpdateBtn" style="display:none" onclick="installUpdate()">下载并重启</button>
           <button class="btn" id="rollbackBtn" style="display:${hasBackup?'':'none'}" onclick="rollbackUpdate()">回退版本</button>
         </div>
+      </div>
+      <div class="set-sep"></div>
+      <div class="about-head">
+        <div class="about-sub">数据只存在本机，不联网上传</div>
+        <div class="path">数据文件：${esc(path)}</div>
       </div>
     </div>
   </div>`;
@@ -1906,13 +1942,13 @@ function paintUpdatePanel(info) {
 function _paintUpdatePanel(info) {
   if (!info) return;
   updateInfoCache = info;
-  const desc = $('updateDesc'), status = $('updateStatus');
-  if (!desc || !status) return; // 当前不在设置页
+  const desc = $('updateDesc');
+  if (!desc) return; // 当前不在设置页
   const st = (info && info.state) || { status: 'idle' };
   const res = (st.result && st.result.ok) ? st.result : null;
   const btnCheck = $('checkUpdateBtn'), btnInstall = $('installUpdateBtn'), btnRollback = $('rollbackBtn');
   const btnDismiss = $('dismissUpdateBtn'), btnRestore = $('restoreUpdateBtn');
-  const notesWrap = $('updateNotesWrap'), notes = $('updateNotes'), extra = $('updateExtra');
+  const notesWrap = $('updateNotesWrap'), extra = $('updateExtra');
   const autoToggle = $('autoUpdateToggle');
   const show = (el, on) => { if (el) el.style.display = on ? '' : 'none'; };
 
@@ -1924,9 +1960,8 @@ function _paintUpdatePanel(info) {
   if (btnRollback) btnRollback.style.display = info.has_backup ? '' : 'none';
   // 下载流程自己更新状态文案，期间不要覆盖面板
   if (updateDownloading) return;
+  // 检查结果不再常驻在「关于」板块里，统一用 toast 轻提示；这里只维护按钮状态
   desc.textContent = '更新只替换程序，待办数据保持不变';
-  status.className = 'data-status';
-  status.textContent = '';
   show(btnInstall, false);
   show(notesWrap, false);
   show(extra, false);
@@ -1936,42 +1971,22 @@ function _paintUpdatePanel(info) {
   const dismissed = String(info.dismissed || '');
   const checking = updateBusy || st.status === 'checking';
   if (checking) {
-    status.textContent = '正在检查最新版本…';
     if (btnCheck) { btnCheck.disabled = true; btnCheck.textContent = '检查中…'; }
     return;
   }
   if (btnCheck) { btnCheck.disabled = false; btnCheck.textContent = '检查更新'; }
 
-  if (st.status === 'error') {
-    status.className = 'data-status err';
-    status.textContent = st.error || '检查更新失败';
-    return;
+  if (st.status === 'error') return;
+  if (res && res.available) {
+    const skipped = dismissed === String(res.latest || '');
+    show(btnInstall, true);
+    if (btnInstall) btnInstall.disabled = false;
+    // 隐藏设置页「关于」板块中的「更新内容」发布说明，检查更新、下载重启等更新功能照常保留
+    show(notesWrap, false);
+    show(extra, true);
+    show(btnDismiss, !skipped);
+    show(btnRestore, skipped);
   }
-  if (res) {
-    const cachedTag = res.cached ? '（暂时无法在线检查，显示上次结果）' : '';
-    if (res.available) {
-      const skipped = dismissed === String(res.latest || '');
-      status.className = 'data-status ok';
-      const cur = res.current || info.current || '';
-      status.textContent = '发现新版本 v' + res.latest + ' · 当前 v' + cur
-        + (skipped ? ' · 已忽略该版本提醒' : '') + cachedTag;
-      show(btnInstall, true);
-      if (btnInstall) btnInstall.disabled = false;
-      const noteText = String(res.notes || '').trim();
-      if (notes && notesWrap) {
-        notes.textContent = noteText;
-        show(notesWrap, !!noteText);
-      }
-      show(extra, true);
-      show(btnDismiss, !skipped);
-      show(btnRestore, skipped);
-      return;
-    }
-    status.className = 'data-status ok';
-    status.textContent = '已是最新版本' + cachedTag;
-    return;
-  }
-  // 尚未检查（空闲）：不显示额外文字，等自动检查/手动检查填充
 }
 
 window.toggleAutoUpdateCheck = async (el) => {
@@ -1992,7 +2007,6 @@ window.checkUpdate = async () => {
   if (updateBusy) return;
   updateBusy = true;
   try {
-    if (!$('updateStatus')) return;
     let info = updateInfoCache;
     if (!info) { try { info = await pywebview.api.update_info(); } catch (e) {} }
     if (info) paintUpdatePanel(info);
@@ -2005,6 +2019,8 @@ window.checkUpdate = async () => {
     if (r && r.ok && r.available) lastUpdateToastVersion = String(r.latest || '');
     if (state.page === 'settings') paintUpdatePanel(info);
     if (!r || !r.ok) toast('检查更新失败', (r && r.error) || '', true);
+    else if (r.available) toast('发现新版本 v' + r.latest, '打开设置页即可下载更新', true);
+    else toast('已是最新版本', '', true);
   } finally {
     updateBusy = false;
   }
@@ -2036,16 +2052,14 @@ window.installUpdate = async () => {
   }
   if (!res || !res.available) return;
   askConfirm('下载并重启', '下载后会自动替换程序并重启；如果新版本无法启动会自动回退。继续吗？', async () => {
-    const desc = $('updateDesc'), status = $('updateStatus');
     const btnCheck = $('checkUpdateBtn'), btnInstall = $('installUpdateBtn');
     updateDownloading = true;
-    if (status) { status.className = 'data-status'; status.textContent = '下载中 0%'; }
     if (btnCheck) btnCheck.disabled = true;
-    if (btnInstall) btnInstall.disabled = true;
+    if (btnInstall) { btnInstall.disabled = true; btnInstall.textContent = '下载中 0%'; }
     const timer = setInterval(async () => {
       try {
         const p = await pywebview.api.update_progress();
-        if (status && p && p.percent >= 0) status.textContent = '下载中 ' + p.percent + '%';
+        if (btnInstall && p && p.percent >= 0) btnInstall.textContent = '下载中 ' + p.percent + '%';
       } catch (e) {}
     }, 400);
     let r;
@@ -2054,14 +2068,12 @@ window.installUpdate = async () => {
     clearInterval(timer);
     updateDownloading = false;
     if (!r.ok) {
-      if (status) { status.className = 'data-status err'; status.textContent = r.error || ''; }
       if (btnCheck) btnCheck.disabled = false;
-      if (btnInstall) btnInstall.disabled = false;
+      if (btnInstall) { btnInstall.disabled = false; btnInstall.textContent = '下载并重启'; }
       toast('下载失败', r.error || '', true);
       return;
     }
-    if (status) { status.className = 'data-status ok'; status.textContent = r.msg || ''; }
-    if (desc) desc.textContent = '更新准备就绪，即将重启…';
+    toast('更新准备就绪，即将重启…', '', true);
     if (btnCheck) btnCheck.disabled = true;
     if (btnInstall) btnInstall.disabled = true;
     // 等界面把状态画出来再退出；更新器会在进程退出后接管文件替换
@@ -2102,8 +2114,7 @@ window.rollbackUpdate = () => {
     try { r = await pywebview.api.rollback_update(); }
     catch (e) { r = { ok: false, error: String(e) }; }
     if (!r.ok) { toast('回退失败', r.error || '', true); return; }
-    const status = $('updateStatus');
-    if (status) { status.className = 'data-status ok'; status.textContent = r.msg || ''; }
+    toast(r.msg || '已回退版本', '', true);
     setTimeout(() => { pywebview.api.quit_for_update().catch(() => {}); }, 1200);
   }, { okText: '回退版本' });
 };
