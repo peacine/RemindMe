@@ -22,10 +22,10 @@ Requires the WebView2 runtime (built into Windows 11; usually installed with Edg
 - Create / edit / delete, with notes, daily / weekly / monthly repeat, and remind-before; start and end times are minute-precise
 - Today / This week / All views; items spanning multiple days are never missed
 - Four status colors: red overdue / orange due today / green in progress / blue not started
-- Drag to reorder; double-click for a read-only detail view
+- Drag to reorder; double-click for a read-only detail view, with long text and URLs wrapped automatically
 
 **Reminders**
-- A standalone always-on-top window in the top-right corner of the desktop; height adapts to content and it can be dragged
+- A standalone always-on-top window in the top-right corner of the desktop; height adapts to content and it can be dragged; its appearance follows the main window's theme and background style (Plain / Frosted)
 - "In progress / Done" actions with an optional completion note; dismissing without handling reminds you again in 1 hour
 - Do-not-disturb period (can cross midnight); reminders are held and merged when it ends
 - Reminders missed during sleep are combined into one summary window — handle them one by one or snooze the whole batch
@@ -52,6 +52,7 @@ Requires the WebView2 runtime (built into Windows 11; usually installed with Edg
 - Collapsible sidebar; the window remembers its last position and size and can be resized from all edges and corners
 - Maximize / restore uses the system-native window scaling animation, keeping the custom title bar and rounded corners
 - Custom title bar and tray right-click menu
+- Lean memory footprint: the main window, reminder window and tray menu share one renderer process, and the GPU process is merged under software rendering
 
 ## Settings
 

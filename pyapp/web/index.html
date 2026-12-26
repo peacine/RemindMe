@@ -142,6 +142,8 @@ try {
   background: #3E4048;
   border-color: rgba(255,255,255,.12);
 }
+/* 上面的 border-color 会把 toast 左侧 4px 的蓝色强调条一并覆盖掉，这里单独补回 */
+:root[data-backdrop="acrylic"] .toast { border-left-color: var(--accent); }
 /* 分段控件（今天 / 本周 / 全部）：同纯色保留 --chip 浅灰轨道底，当前项再浮一枚亮玻璃片 */
 :root[data-backdrop="acrylic"] .seg.switch-seg .seg-thumb {
   background: var(--card);
@@ -356,7 +358,7 @@ body.is-max .rs-handle { display:none; }
 .card.overdue:hover, .card.due-today:hover,
 .card.in-progress:hover, .card.not-started:hover {
   border-color:var(--gr);
-  box-shadow:0 0 0 1px var(--gr), 0 0 12px 2px var(--ga), 0 0 22px 4px var(--gb);
+  box-shadow:0 0 0 1px var(--gr), 0 0 8px 1px var(--ga), 0 0 15px 2px var(--gb);
 }
 /* 深色底上同色光更吃亮度，两层光各提一点，避免糊成一片看不见 */
 :root[data-theme="dark"] .card.overdue     { --ga:rgba(226,75,74,.24); --gb:rgba(226,75,74,.09); }
@@ -609,6 +611,9 @@ body.menu-open .at-icon-btn::after { opacity:0 !important; }
 /* 详情弹窗由双击打开：软件渲染下 200ms 淡入会先露出空遮罩、内容再慢慢浮现，
    看起来像「闪一下」。双击是连续动作，弹窗应瞬间完整出现，不做淡入。 */
 #detailOverlay .dialog { animation: none; }
+/* 详情正文里的长文本 / 长 URL 自动折行，避免撑出横向滚动条（如完成情况里贴超长链接） */
+#detailBody { overflow-wrap: anywhere; word-break: break-word; }
+#detailBody .text-link { word-break: break-all; }
 .dialog h2 { font-size:19px; font-weight:600; margin-bottom:20px; }
 /* 详情弹窗允许选中文字并手动复制；全局 user-select:none 只用于卡片区防误选 */
 #detailOverlay .dialog, #detailOverlay .dialog * {

@@ -132,6 +132,14 @@ def patch_webview2_args():
         extra.append("--disable-gpu")
     # 调试用：临时追加参数，例如 REMINDME_WV_ARGS="--disable-gpu"
     extra += os.environ.get("REMINDME_WV_ARGS", "").split()
+    # 内存优化（2026-12-26 实测，任务管理器口径私有内存 272MB → 202MB）：
+    # - 三个 WebView2 窗口（主界面 / 提醒浮窗 / 托盘菜单）默认各起一个 renderer，
+    #   限制为 1 个后三个页面共用同一渲染进程，少两个 renderer（~70MB → ~45MB）；
+    # - 软件渲染模式下再把 GPU 进程并入浏览器进程（--in-process-gpu），少一个
+    #   ~28MB 的 gpu-process；开硬件加速（webview2_gpu.flag）时不加，保持独立 GPU 进程。
+    extra.append("--renderer-process-limit=1")
+    if "--disable-gpu" in extra:
+        extra.append("--in-process-gpu")
     if not extra:
         return
     try:
@@ -245,6 +253,10 @@ def resolved_theme():
     if pref in ("light", "dark"):
         return pref
     return "dark" if system_prefers_dark() else "light"
+
+def resolved_backdrop():
+    """设置里的背景风格：雾面 acrylic / 素面 solid（提醒浮窗据此同步外观）。"""
+    return "acrylic" if load_settings().get("backdrop") == "acrylic" else "solid"
 
 def res_path(rel):
     if getattr(sys, "frozen", False):
@@ -3876,6 +3888,7 @@ class App:
             return
         payload_data = dict(p)
         payload_data["theme"] = resolved_theme()
+        payload_data["backdrop"] = resolved_backdrop()
         payload_data["lang"] = current_lang()
         token = "%d_%s" % (int(time.time() * 1000),
                            payload_data.get("rid") or payload_data.get("count") or 0)
