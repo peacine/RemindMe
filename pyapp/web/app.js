@@ -100,6 +100,9 @@ window.setLanguage = async (value) => {
   const pt = $('pageTitle');
   if (pt) pt.textContent = { todos: '待办', archive: '归档', settings: '设置' }[state.page] || '';
   window.I18N.apply();
+  // 自绘下拉按最长选项文案定宽，中英文长度不同：给已存在的下拉重新量宽，
+  // 避免从英文切回中文后「不重复」等较长选项被旧宽度截成「不…」
+  document.querySelectorAll('.win-select[data-ws-wrap]').forEach(el => fitWinSelectWidth(el.dataset.wsWrap));
   // 设置页切语言最常见：原地重绘设置页并保留滚动位置；其它页按新语言重渲染
   if (state.page === 'settings') await renderSettings(true);
   else render();
@@ -109,6 +112,20 @@ window.setLanguage = async (value) => {
 darkMq.addEventListener('change', () => {
   if (themePref() === 'system') applyTheme('system');
 });
+
+// ---------- 背景风格 ----------
+// 素面 solid（默认，与之前一致）/ 雾面 acrylic；实际生效值放在 <html data-backdrop>。
+function applyBackdrop(value) {
+  const p = value === 'acrylic' ? 'acrylic' : 'solid';
+  document.documentElement.dataset.backdrop = p;
+  try { localStorage.setItem('backdropPref', p); } catch (e) {}
+}
+window.setBackdrop = async (value) => {
+  const p = value === 'acrylic' ? 'acrylic' : 'solid';
+  await pywebview.api.set_setting('backdrop', p);
+  applyBackdrop(p);
+  settingsSaved();
+};
 
 // ---------- 导航 ----------
 document.querySelectorAll('.nav-item').forEach(el => {
@@ -1394,8 +1411,8 @@ async function showArchiveDetail(id) {
   clearDetailSelection();
   $('detailOverlay').classList.add('show');
 }
+// 详情弹窗只由「关闭」按钮收起：点遮罩/弹窗外区域不会误关，方便对着背景继续看或选中文字
 $('detailClose').addEventListener('click', () => { clearDetailSelection(); $('detailOverlay').classList.remove('show'); });
-$('detailOverlay').addEventListener('click', e => { if (e.target === $('detailOverlay')) { clearDetailSelection(); $('detailOverlay').classList.remove('show'); } });
 async function openEdit(id) {
   state.editingId = id;
   closeTimePicker();
@@ -1577,6 +1594,9 @@ function fitWinSelectWidth(id) {
   const def = state.winSelects[id];
   const btn = document.querySelector(`.win-sel-btn[data-ws="${id}"]`);
   if (!def || !btn || !def.options.length) return;
+  // 新建/编辑弹窗里的两列下拉直接撑满列宽：按最长选项定宽会把中文「不重复」
+  // 压成「不…」，也会让下拉框和同列的日期/时间框左右不齐
+  if (btn.closest('.dialog-edit')) { btn.style.width = ''; return; }
   const label = btn.querySelector('.win-sel-label');
   const arrow = btn.querySelector('.win-sel-arrow');
   const cs = getComputedStyle(btn);
@@ -1740,7 +1760,7 @@ async function renderSettings(keepScroll) {
   closeWinSelect();
   // 这些读取互不依赖，并行发起，减少 JS ↔ Python 桥接的串行等待
   const [auto, path, closeActionRaw, remindStayRaw, backupInfo,
-         dndOnRaw, dndStartRaw, dndEndRaw, themeRaw, appVersionRaw,
+         dndOnRaw, dndStartRaw, dndEndRaw, themeRaw, backdropRaw, appVersionRaw,
          updateInfoRaw] = await Promise.all([
     pywebview.api.get_autostart(),
     pywebview.api.db_path(),
@@ -1751,6 +1771,7 @@ async function renderSettings(keepScroll) {
     pywebview.api.get_setting('dnd_start'),
     pywebview.api.get_setting('dnd_end'),
     pywebview.api.get_setting('theme'),
+    pywebview.api.get_setting('backdrop'),
     pywebview.api.app_version(),
     pywebview.api.update_info()
   ]);
@@ -1758,6 +1779,7 @@ async function renderSettings(keepScroll) {
   const remindStay = remindStayRaw || 'sticky';
   const dndOn = !!dndOnRaw, dndStart = dndStartRaw || '22:00', dndEnd = dndEndRaw || '08:00';
   const themeValue = themeRaw || 'system';
+  const backdropValue = backdropRaw === 'acrylic' ? 'acrylic' : 'solid';
   // 版本号来自后端的 version.py（与 exe 文件属性同源），取不到就只显示名字
   const appVersion = String(appVersionRaw || '').trim();
   const hasBackup = !!(updateInfoRaw && updateInfoRaw.has_backup);
@@ -1787,6 +1809,17 @@ async function renderSettings(keepScroll) {
             { value: 'dark', label: '深色' }
           ],
           onChange: 'setTheme'
+        })}
+      </div>
+      <div class="set-row">
+        <div class="info"><div class="t">背景</div><div class="d">素面：干净利落的纯色底面；雾面：柔和细腻的磨砂质感</div></div>
+        ${winSelectHtml('backdropSel', {
+          value: backdropValue,
+          options: [
+            { value: 'solid', label: '素面' },
+            { value: 'acrylic', label: '雾面' }
+          ],
+          onChange: 'setBackdrop'
         })}
       </div>
     </div>
@@ -2307,8 +2340,9 @@ window.tbDoubleClick = (e) => {
 
 // ---------- 初始化 ----------
 window.addEventListener('pywebviewready', async () => {
-  // settings.json 才是偏好的准绳：先把主题对齐，再渲染第一屏
+  // settings.json 才是偏好的准绳：先把主题和背景对齐，再渲染第一屏
   try { applyTheme(await pywebview.api.get_setting('theme') || 'system'); } catch (e) {}
+  try { applyBackdrop(await pywebview.api.get_setting('backdrop')); } catch (e) {}
   try { applyNavCollapsed(await pywebview.api.get_setting('nav_collapsed'), true); } catch (e) {}
   // 首屏用 localStorage 抢先定语言，这里和 settings.json 对齐；不一致就重载一次全量纠正
   try { window.I18N.syncFromBackend(await pywebview.api.get_setting('language')); } catch (e) {}

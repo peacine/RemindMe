@@ -20,6 +20,8 @@
     '跟随系统时，随 Windows 的深浅色设置自动切换': 'When following the system, the theme switches automatically with the Windows light/dark setting',
     '语言': 'Language', '界面语言，切换后自动重新加载': 'Interface language, reloads on change',
     '浅色': 'Light', '深色': 'Dark',
+    '背景': 'Background', '素面': 'Plain', '雾面': 'Frosted',
+    '素面：干净利落的纯色底面；雾面：柔和细腻的磨砂质感': 'Plain: a clean solid surface; Frosted: a soft, finely frosted texture',
     '今天': 'Today', '本周': 'This week', '全部': 'All',
     '全选': 'Select all', '全选所有': 'Select all', '取消选择': 'Clear selection',
     '删除': 'Delete', '导出': 'Export', '导出选中': 'Export selected',

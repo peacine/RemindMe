@@ -42,8 +42,17 @@ a = Analysis(
     runtime_hooks=[],
     # 这些库应用完全不用，是 webview 依赖链(pkg_resources/setuptools)间接带进来的：
     # lxml 的 etree/objectify 两个 pyd 就占 ~3MB，bs4/html5lib 也白白进 PYZ。
+    # 另外：setuptools 的运行时 hook 会把自带的 distutils tests / pygments / _pytest /
+    # packaging / more_itertools 全拖进来（约 3MB 未压缩）；bottle 只在模板功能里
+    # 懒导入 jinja2；pefile / PyInstaller 只在构建期用。运行期都不需要，统一排掉。
+    # 注意：openpyxl 是导出 Excel 真正要用的，不能排；cffi 被 clr_loader/pythonnet 用，保留。
     excludes=['tkinter', 'matplotlib', 'numpy', 'pandas',
-              'lxml', 'bs4', 'html5lib'],
+              'lxml', 'bs4', 'html5lib',
+              'setuptools', 'pkg_resources', 'distutils', '_distutils_hack',
+              'pygments', '_pytest', 'pytest', 'py', 'pluggy', 'iniconfig',
+              'packaging', 'more_itertools', 'jaraco', 'backports',
+              'jinja2', 'doctest', 'pydoc', 'pydoc_data',
+              'unittest', 'test', 'pefile', 'PyInstaller'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
@@ -60,6 +69,9 @@ a.binaries = [
             and any(b[0].lower().startswith('pil\\' + ext + '.')
                     for ext in _drop_pil_exts))
 ]
+# 注意：不能删 pywebview/lib/runtimes 下的 win-arm64、win-x86 目录。
+# platforms/edgechromium.py 导入时会循环检查 win-arm64 / win-x64 / win-x86 三份
+# 加载器，缺任何一个都会在启动时抛 FileNotFoundError（Cannot find win-arm64）。
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

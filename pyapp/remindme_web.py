@@ -2556,12 +2556,15 @@ class Api:
             area = _monitor_work_area(hwnd) or (0, 0, 1, 1)
             rx = (sx - area[0]) / max(area[2], 1)
             rx = min(max(rx, 0.0), 1.0)
+            set_window_transitions_disabled(hwnd, True)
             u.ShowWindow(h, 9)  # SW_RESTORE：最大化 -> 浮动窗口
             clear_topmost(hwnd, "拖动还原")
             for _ in range(30):  # 等还原真正生效，否则读到的还是最大化时的矩形
                 if not u.IsZoomed(h):
                     break
                 time.sleep(0.01)
+            # 拖动还原不走原生缩放动画，窗口直接跟手走
+            set_window_transitions_disabled(hwnd, False)
             time.sleep(0.02)
             r = _win_rect(hwnd)
             grab_x = min(max(int(rx * r[2]), 0), max(r[2] - 1, 0))
@@ -4424,9 +4427,131 @@ def prepare_frameless(window):
         dwm.DwmSetWindowAttribute(h, 38, ctypes.byref(none), ctypes.sizeof(none))
     except Exception as e:
         _log(f"关闭 Mica 失败：{e}")
+    # 补回窗口边框样式，让系统照常播放最大化/还原/最小化动画（外观仍由网页自绘）
+    enable_native_frame_animation(hwnd)
     # 主窗口是普通窗口，创建时可能被系统临时放到置顶层，先退回来
     clear_topmost(hwnd, "启动")
     sync_window_corner(hwnd)
+
+
+# ---------------- 原生窗口动画（最大化 / 还原 / 最小化） ----------------
+# 参考 Electron / WorkBuddy 的无边框做法：WinForms 的 FormBorderStyle=None 会把
+# WS_CAPTION / WS_THICKFRAME 等样式从窗口上摘掉，Windows 于是跳过最大化和还原
+# 的系统动画（瞬间跳变）。这里把样式补回去，让 DWM 播放原生缩放动画；同时子类化
+# 窗口过程，在 WM_NCCALCSIZE 里返回 0 把系统标题栏/边框占位收掉——整窗仍是我们
+# 自己的客户区，自绘标题栏、圆角、阴影和现有拖动/缩放逻辑都不受影响。
+_WS_CAPTION = 0x00C00000
+_WS_THICKFRAME = 0x00040000
+_WS_SYSMENU = 0x00080000
+_WS_MINIMIZEBOX = 0x00020000
+_WS_MAXIMIZEBOX = 0x00010000
+_GWL_STYLE = -16
+_GWLP_WNDPROC = -4
+_WM_NCCALCSIZE = 0x0083
+_WM_NCHITTEST = 0x0084
+_HTCLIENT = 1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+_DWMWA_TRANSITIONS_FORCEDISABLED = 3
+_FRAME_HOOK = {"hwnd": 0, "cb": None, "old": 0}
+
+
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [("rgrc", ctypes.wintypes.RECT * 3), ("lppos", ctypes.c_void_p)]
+
+
+def _frame_wndproc(hwnd, msg, wparam, lparam):
+    if msg == _WM_NCCALCSIZE and wparam:
+        # 整窗通常全是客户区（返回 0，系统不再占标题栏/边框）。
+        # 最大化时带 WS_THICKFRAME 的窗口会被系统向外多扩一圈不可见缩放边框
+        # （外框比工作区大，标准窗口靠非客户区把它抵掉）；把客户区按这圈边框
+        # 缩回去，页面就刚好铺满工作区、不压任务栏。
+        try:
+            u = ctypes.windll.user32
+            u.IsZoomed.restype = ctypes.c_int
+            u.IsZoomed.argtypes = [ctypes.c_void_p]
+            if u.IsZoomed(ctypes.c_void_p(hwnd)):
+                fx, fy = _frame_overhang(hwnd)
+                if fx or fy:
+                    params = ctypes.cast(lparam, ctypes.POINTER(_NCCALCSIZE_PARAMS)).contents
+                    rc = params.rgrc[0]
+                    rc.left += fx
+                    rc.top += fy
+                    rc.right -= fx
+                    rc.bottom -= fy
+        except Exception:
+            pass
+        return 0
+    if msg == _WM_NCHITTEST:
+        return _HTCLIENT  # 命中测试全按客户区；拖动与八向缩放仍走现有逻辑
+    old = _FRAME_HOOK.get("old")
+    if old:
+        try:
+            return ctypes.windll.user32.CallWindowProcW(
+                ctypes.c_void_p(old), hwnd, msg, wparam, lparam)
+        except Exception:
+            pass
+    return 0
+
+
+def _maximized_client_rect(hwnd):
+    """最大化窗口的可见内容区域（外框扣掉四周不可见缩放边框），用于和工作区比对。"""
+    rect = _win_rect(hwnd)
+    if not rect:
+        return None
+    fx, fy = _frame_overhang(hwnd)
+    return (rect[0] + fx, rect[1] + fy,
+            max(rect[2] - 2 * fx, 1), max(rect[3] - 2 * fy, 1))
+
+
+def enable_native_frame_animation(hwnd):
+    """给无边框窗口补回标准边框样式并子类化，恢复系统最大化/还原动画。可重复调用。"""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        if _FRAME_HOOK.get("hwnd") == hwnd:
+            return
+        u = ctypes.windll.user32
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            getl, setl = u.GetWindowLongPtrW, u.SetWindowLongPtrW
+        else:
+            getl, setl = u.GetWindowLongW, u.SetWindowLongW
+        getl.restype = ctypes.c_ssize_t
+        getl.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+        setl.restype = ctypes.c_ssize_t
+        setl.argtypes = [ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        u.CallWindowProcW.restype = ctypes.c_ssize_t
+        u.CallWindowProcW.argtypes = [ctypes.c_void_p, ctypes.wintypes.HWND,
+                                      ctypes.wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+        wndproc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.wintypes.HWND,
+                                     ctypes.wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
+        cb = wndproc(_frame_wndproc)
+        old = setl(hwnd, _GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value)
+        _FRAME_HOOK.update(hwnd=hwnd, cb=cb, old=int(old) if old else 0)
+        style = int(getl(hwnd, _GWL_STYLE))
+        new_style = (style | _WS_CAPTION | _WS_THICKFRAME | _WS_SYSMENU
+                     | _WS_MINIMIZEBOX | _WS_MAXIMIZEBOX)
+        if new_style != style:
+            setl(hwnd, _GWL_STYLE, new_style)
+        u.SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                       _SWP_FRAMECHANGED | _SWP_NOMOVE | _SWP_NOSIZE
+                       | _SWP_NOZORDER | _SWP_NOACTIVATE)
+    except Exception as e:
+        _log(f"启用原生窗口动画失败：{e}")
+
+
+def set_window_transitions_disabled(hwnd, disabled):
+    """临时关闭/恢复 DWM 窗口过渡动画（用于拖动还原、工作区兜底这类不该播动画的场合）。"""
+    try:
+        dwm = ctypes.windll.dwmapi
+        val = ctypes.c_int(1 if disabled else 0)
+        dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), _DWMWA_TRANSITIONS_FORCEDISABLED,
+                                  ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
 
 
 # DWMWA_WINDOW_CORNER_PREFERENCE = 33（Win11 22000+）
@@ -4640,6 +4765,34 @@ def _rect_close(a, b, tol=2):
     return all(abs(int(x) - int(y)) <= tol for x, y in zip(a, b))
 
 
+def _frame_overhang(hwnd):
+    """补回标准边框样式后，最大化外框每边会多出一圈不可见缩放边框（物理像素）。
+
+    我们的窗口用 WM_NCCALCSIZE 返回 0 把非客户区收掉了，这圈外扩会真实盖住工作区边缘
+    和任务栏，所以写 MaximizedBounds 时要把它扣回来。返回 (fx, fy)。
+    """
+    try:
+        if not _FRAME_HOOK.get("hwnd") or not hwnd:
+            return 0, 0
+        u = ctypes.windll.user32
+        u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u.GetWindowLongPtrW.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+        style = int(u.GetWindowLongPtrW(hwnd, _GWL_STYLE)) & 0xFFFFFFFF
+        ex = int(u.GetWindowLongPtrW(hwnd, -20)) & 0xFFFFFFFF
+        u.GetDpiForWindow.restype = ctypes.c_uint
+        dpi = int(u.GetDpiForWindow(hwnd)) or 96
+        r = ctypes.wintypes.RECT(0, 0, 0, 0)
+        u.AdjustWindowRectExForDpi.argtypes = [
+            ctypes.POINTER(ctypes.wintypes.RECT), ctypes.wintypes.DWORD,
+            ctypes.wintypes.BOOL, ctypes.wintypes.DWORD, ctypes.wintypes.UINT]
+        u.AdjustWindowRectExForDpi.restype = ctypes.wintypes.BOOL
+        if not u.AdjustWindowRectExForDpi(ctypes.byref(r), style, False, ex, dpi):
+            return 0, 0
+        return max(-r.left, r.right), max(r.bottom, 0)
+    except Exception:
+        return 0, 0
+
+
 def apply_maximized_bounds(window):
     """把“最大化”范围限制在当前显示器的工作区（WorkingArea）。
 
@@ -4653,7 +4806,8 @@ def apply_maximized_bounds(window):
     try:
         import System.Drawing as Drawing
         native = window.native
-        rects = _monitor_rects(_window_hwnd(window))
+        hwnd = _window_hwnd(window)
+        rects = _monitor_rects(hwnd)
         if not rects:
             return None
         mon, work = rects
@@ -4685,20 +4839,25 @@ def fit_maximized_hwnd(hwnd):
         rect = _monitor_work_area(hwnd)
         if not rect or not u.IsZoomed(h):
             return False
-        cur = _win_rect(hwnd)
+        cur = _maximized_client_rect(hwnd)
         if _rect_close(cur, rect):
             return True
         if _in_move_size_loop(hwnd):
             return False  # 正在拖动：别插手，等松手后下一轮再对齐
-        u.SetWindowPos(h, None, rect[0], rect[1], rect[2], rect[3],
+        # 最大化外框四周带一圈不可见缩放边框，SetWindowPos 的目标要把这圈算回去
+        fx, fy = _frame_overhang(hwnd)
+        u.SetWindowPos(h, None, rect[0] - fx, rect[1] - fy,
+                       rect[2] + 2 * fx, rect[3] + 2 * fy,
                        0x0004 | 0x0010)  # SWP_NOZORDER | SWP_NOACTIVATE
         time.sleep(0.15)
-        cur = _win_rect(hwnd)
+        cur = _maximized_client_rect(hwnd)
         # 偏差超过 8px 才用「还原 + 重新最大化」这种会闪的兜底手段
         if not _rect_close(cur, rect, tol=8):
+            set_window_transitions_disabled(hwnd, True)
             u.ShowWindow(h, 9)  # SW_RESTORE
             u.ShowWindow(h, 3)  # SW_MAXIMIZE
-            cur = _win_rect(hwnd)
+            set_window_transitions_disabled(hwnd, False)
+            cur = _maximized_client_rect(hwnd)
         ok = _rect_close(cur, rect)
         _log("最大化窗口跟到工作区 %d,%d %dx%d：%s" % (rect + ("已对齐" if ok else "仍不匹配",)))
         return ok
@@ -4798,7 +4957,7 @@ def start_work_area_watcher(window, interval=0.25):
                 if _DRAG_STATE.get("active") or _in_move_size_loop(hwnd):
                     mismatch = 0
                     continue
-                if _rect_close(_win_rect(hwnd), area):
+                if _rect_close(_maximized_client_rect(hwnd), area):
                     mismatch = 0
                     continue
                 mismatch += 1
